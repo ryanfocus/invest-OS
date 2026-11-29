@@ -224,6 +224,14 @@ def _reconnect_quotes(broker) -> None:
         logger.warning("重新連線報價主機失敗：%s（照樣繼續重試）", exc)
 
 
+def _sleep_until(clk, today: date, at: clock, what: str) -> None:
+    """睡到今天的 `at` 再 `what`；已經過了（補跑、前一步拖慢）就不睡。"""
+    wait = (datetime.combine(today, at) - clk.now()).total_seconds()
+    if wait > 0:
+        logger.info("等到 %s %s", at.strftime("%H:%M:%S"), what)
+        clk.sleep(wait)
+
+
 def _fetch_open_prices(broker, clk, today: date, cutoff: clock | None,
                        trading_day: int) -> OpenPrices:
     """等到 08:45:05 讀開盤價，沒拿齊就照時間表重試到 `cutoff`（設定的 `entry_cutoff`）。
@@ -239,11 +247,7 @@ def _fetch_open_prices(broker, clk, today: date, cutoff: clock | None,
     - 重連只由這裡主動做一次。重連失敗時，之後每一次讀價 broker 都會自己再試著連
       （見 `CapitalBroker.reconnect_quotes`）——連線真的斷了，繼續試是對的。
     """
-    first_read = datetime.combine(today, FIRST_READ_AT)
-    wait = (first_read - clk.now()).total_seconds()
-    if wait > 0:
-        logger.info("等到 %s 讀開盤價", FIRST_READ_AT.strftime("%H:%M:%S"))
-        clk.sleep(wait)
+    _sleep_until(clk, today, FIRST_READ_AT, "讀開盤價")
 
     read_start = clk.now()
     fast_until = read_start + timedelta(seconds=FAST_RETRY_WINDOW_SECONDS)
@@ -268,15 +272,6 @@ def _fetch_open_prices(broker, clk, today: date, cutoff: clock | None,
 
 
 _SIDE_BY_SIGNAL = {strategy.LONG: BUY, strategy.SHORT: SELL}
-
-
-def _wait_for_order_time(clk, today: date) -> None:
-    """等到 `ORDER_AT` 再送單；已經過了（開盤價晚到、補跑）就不等。"""
-    order_at = datetime.combine(today, ORDER_AT)
-    wait = (order_at - clk.now()).total_seconds()
-    if wait > 0:
-        logger.info("等到 %s 送單", ORDER_AT.strftime("%H:%M:%S"))
-        clk.sleep(wait)
 
 
 def _place_entry_order(
@@ -793,10 +788,11 @@ def _run_strategy(
         return failed(f"狀態檔異常，未下單：{state_error}")
 
     # 等到送單時刻（ADR-0007）。訊號與觀測已經在上面做完——等的只有送單。
-    # 不會送單的日子（開關關著、不動作）不等，直接結束。
+    # 不會送單的日子不等，直接結束：開關關著、狀態檔讀不懂（上面已經返回）、
+    # 訊號沒有方向（不動作；與 `_place_entry_order` 用同一張 `_SIDE_BY_SIGNAL` 判斷）。
     # 位置在時間關卡**之前**：界線比的是真正要送單的那一刻。
     if config.auto_order_enabled and result.signal in _SIDE_BY_SIGNAL:
-        _wait_for_order_time(clk, today)
+        _sleep_until(clk, today, ORDER_AT, "送單")
 
     # ⚠️ **時間關卡。** 排程設了「錯過就補跑」，而這個程式沒有時鐘——
     #    停電或 Windows 強制更新重開之後，這一班會在電腦回來的那一刻觸發，
@@ -819,15 +815,15 @@ def _run_strategy(
     #
     #    這個界線同時也是取開盤價的放棄時刻（`_give_up_time`）——一個時間管兩件事，
     #    設定檔裡只有一個數字要改（2026-11-23 與使用者決定合併）。
-    decided_at = clk.now().time()
+    sending_at = clk.now().time()
     if (config.auto_order_enabled and config.entry_cutoff is not None
-            and decided_at > config.entry_cutoff):
+            and sending_at > config.entry_cutoff):
         # 時刻寫到秒：界線就在重試的盡頭，「08:50 才要下單，已過 08:50」會讓人看不懂
-        reason = (f"這班在 {decided_at.strftime('%H:%M:%S')} 才要下單，"
+        reason = (f"這班在 {sending_at.strftime('%H:%M:%S')} 才要下單，"
                   f"已過 {config.entry_cutoff.strftime('%H:%M')} 的界線，未下單")
         logger.error("%s", reason)
         _send(build_entry_too_late_payload(
-            result.signal, decided_at, config.entry_cutoff, today))
+            result.signal, sending_at, config.entry_cutoff, today))
         return EntryOutcome(
             signal=result.signal, opens=opens, notified=notified, exit_code=1,
             failure=reason, contracts=contracts, is_settlement_day=settlement,
@@ -1280,7 +1276,7 @@ def _build_runtime(require_account: bool = True):
 def main(argv=None) -> int:
     """排程的進入點。兩班各叫一次：
 
-        python main.py entry    08:44 起跑，開盤價一到就進場
+        python main.py entry    08:44 起跑，08:45:05 讀開盤價，08:46 進場
         python main.py exit     13:40 出場（結算日 13:30）
         python main.py account  查出可下單的帳號（第一次設定時用）
 
@@ -1291,7 +1287,7 @@ def main(argv=None) -> int:
 
     parser = argparse.ArgumentParser(description="OS 策略")
     parser.add_argument("stage", choices=("entry", "exit", "account"),
-                        help="entry=08:44 起跑、開盤價一到就進場，exit=13:40 出場，"
+                        help="entry=08:44 起跑、08:46 進場，exit=13:40 出場，"
                              "account=查出可下單的帳號（給第一次設定的人用）")
     args = parser.parse_args(argv)
 

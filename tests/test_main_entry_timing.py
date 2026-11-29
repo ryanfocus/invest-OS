@@ -174,8 +174,17 @@ def test_days_without_an_order_do_not_wait_for_0846():
     assert no_trade.orders == []
     assert clock.now().time() == time(8, 45, 5)
 
+    clock = FakeClock(8, 44)                              # 狀態檔讀不懂 → 不下單
+    with open(state_path(), "w", encoding="utf-8") as f:
+        f.write("{這不是 JSON")
+    unreadable = TimedBroker(clock)
+    outcome, _ = _run(unreadable, clock, cfg=make_config(**ORDERING))
+    assert outcome.signal == LONG
+    assert unreadable.orders == []
+    assert clock.now().time() == time(8, 45, 5)
 
-def test_the_cutoff_is_checked_at_0846_not_when_the_signal_was_decided():
+
+def test_the_cutoff_is_checked_at_0846_not_when_the_signal_went_out():
     """界線比的是**真的要送單**的那一刻。界線若設在 08:46 之前，等到 08:46 就已經過了——不下單。
 
     出貨設定的界線一定晚於 08:46（`test_schedule_matches_timetable.py` 守著）；

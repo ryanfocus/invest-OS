@@ -173,8 +173,8 @@ def test_an_unresolved_entry_with_the_switch_off_does_not_claim_a_lookup():
 def test_an_unresolved_entry_without_an_order_number_says_how_to_find_it():
     _, notifier = _exit(FakeBroker(query_result=None), _uncertain_entry(order_seq=""))
     text = notifier.text
-    # 進場單 08:46 送（ADR-0007），最晚到 entry_cutoff 08:50
-    assert "沒有拿到委託序號" in text and "08:46～08:50" in text, text
+    # 時段（08:46～08:50）跟著時間表走，由 test_schedule_matches_timetable.py 守著
+    assert "沒有拿到委託序號" in text and "委託查詢" in text, text
     assert "賣出" in text and "0～2 口" in text, text
 
 

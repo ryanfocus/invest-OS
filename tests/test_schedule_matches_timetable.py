@@ -1,7 +1,9 @@
-"""排程腳本的進場時間與程式的時間表**不可以漂移**（ADR-0006）。
+"""排程腳本、程式的時間表、出貨設定與告警文字**不可以漂移**（ADR-0006、ADR-0007）。
 
-進場時間分在兩個地方：`tools/setup_schedule.ps1` 決定幾點叫醒程式，
-`main.FIRST_READ_AT` 決定幾點讀開盤價。只改一邊的後果都很安靜：
+進場的時刻分在好幾個地方：`tools/setup_schedule.ps1` 決定幾點叫醒程式，
+`main.FIRST_READ_AT` 決定幾點讀開盤價，`main.ORDER_AT` 決定幾點送單，
+`config/settings.yaml` 的 `entry_cutoff` 是界線，`notifiers.discord` 的告警
+叫人去 APP 找那筆委託時會講時段。只改一邊的後果都很安靜，例如排程：
 
 - 排程改晚、晚過 08:45:05 → 程式一起跑就直接讀，開盤前的準備變成開盤後才做，
   每天慢十幾秒，沒有任何東西會報錯。
