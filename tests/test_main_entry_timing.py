@@ -1,7 +1,8 @@
-"""進場的時間表（ADR-0006）：08:44 起跑、開盤前準備好、08:45:05 讀開盤價、試到 entry_cutoff（08:50）。
+"""進場的時間表（ADR-0006、0007）：08:44 起跑、開盤前準備好、08:45:05 讀開盤價、
+08:46 送單、試到 entry_cutoff（08:50）。
 
-使用者決定的時刻——**08:45:05 第一次讀**、**試到 entry_cutoff**、補跑與 `none` 時
-**試一分鐘**——這裡就斷言那些。中間的節奏（每秒重讀、重連一次、之後每 10 秒）是實作細節，
+使用者決定的時刻——**08:45:05 第一次讀**、**08:46:00 送單**、**試到 entry_cutoff**、
+補跑與 `none` 時**試一分鐘**——這裡就斷言那些。中間的節奏（每秒重讀、重連一次、之後每 10 秒）是實作細節，
 只斷言「幾秒內就會補讀到」「會重連、只主動重連一次」這種行為，不斷言間隔秒數。
 
 SPEC 的測試原則是只斷言三種外部效果（委託、Discord、狀態檔）。這個檔案是例外：
@@ -18,7 +19,7 @@ from broker.fake import FakeBroker
 from conftest import CONTRACTS, RecordingNotifier, make_config, observations_path, state_path
 from main import run_entry
 from state import read_position
-from strategy import LONG
+from strategy import LONG, NO_TRADE
 
 D = date(2026, 7, 31)
 # 2026/07/31 的實際開盤價：大台高於另兩者 → 做多
@@ -52,6 +53,11 @@ class TimedBroker(FakeBroker):
         self.ready_after_reconnect = ready_after_reconnect
         self.read_times: list = []
         self.reconnect_times: list = []
+        self.order_times: list = []
+
+    def place_order(self, request):
+        self.order_times.append(self.clock.now().time())
+        return super().place_order(request)
 
     def reconnect_quotes(self):
         super().reconnect_quotes()
@@ -68,8 +74,24 @@ class TimedBroker(FakeBroker):
         return GOOD
 
 
+class TimedNotifier(RecordingNotifier):
+    """另外記下每一則 Discord 是幾點發的。"""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.sent_times: list = []
+
+    def __call__(self, payload) -> bool:
+        self.sent_times.append(self.clock.now().time())
+        return super().__call__(payload)
+
+
+ORDERING = dict(auto_order_enabled=True, order_product="TM0000AM")
+
+
 def _run(broker, clock, cfg=None):
-    notifier = RecordingNotifier()
+    notifier = TimedNotifier(clock)
     outcome = run_entry(
         cfg or make_config(),
         today=D,
@@ -97,7 +119,7 @@ def test_the_first_read_happens_at_0845_05():
 
 
 def test_everything_that_can_be_done_before_the_open_is_done_before_the_first_read():
-    """登入、商品清單、訂閱、下單準備都排在讀開盤價**之前**，下單緊接在後。"""
+    """登入、商品清單、訂閱、下單準備都排在讀開盤價**之前**，下單在後。"""
     clock = FakeClock(8, 44)
     broker = TimedBroker(clock)
     _run(broker, clock, cfg=make_config(auto_order_enabled=True, order_product="TM0000AM"))
@@ -105,6 +127,65 @@ def test_everything_that_can_be_done_before_the_open_is_done_before_the_first_re
     assert broker.calls.index("subscribe_quotes") < first_read
     assert broker.calls.index("prepare_order") < first_read
     assert broker.calls.index("place_order") > first_read
+
+
+# --- 08:45:05 讀價、發訊號，08:46:00 才送單（ADR-0007）---
+
+
+def test_the_signal_goes_out_at_0845_05_but_the_order_waits_for_0846():
+    """使用者 2026-11-25 決定：讀價時刻不變，送單準時在 08:46:00（回測用的就是 08:46 進場）。"""
+    clock = FakeClock(8, 44)
+    broker = TimedBroker(clock)
+    _, notifier = _run(broker, clock, cfg=make_config(**ORDERING))
+    assert broker.read_times == [time(8, 45, 5)]
+    assert notifier.sent_times == [time(8, 45, 5)], "訊號不等送單，讀到開盤價就發"
+    assert broker.order_times == [time(8, 46)]
+
+
+def test_open_prices_that_arrive_after_0846_are_ordered_on_at_once():
+    """08:46 已經過了就不再等——拿到開盤價、發完訊號就送。"""
+    clock = FakeClock(8, 44)
+    broker = TimedBroker(clock, ready_at=time(8, 46, 30))
+    _run(broker, clock, cfg=make_config(**ORDERING))
+    assert broker.read_times[-1] >= time(8, 46, 30)
+    assert broker.order_times == [broker.read_times[-1]]
+
+
+def test_a_late_run_after_0846_orders_at_once():
+    """補跑（08:47:30 才被叫起來）：讀到就送，不會再等任何時刻。"""
+    clock = FakeClock(8, 47, 30)
+    broker = TimedBroker(clock)
+    _run(broker, clock, cfg=make_config(**ORDERING))
+    assert broker.order_times == [time(8, 47, 30)]
+
+
+def test_days_without_an_order_do_not_wait_for_0846():
+    """不會送單的日子（開關關著、訊號不動作）不等，08:45:05 讀完、發完訊號就結束。"""
+    clock = FakeClock(8, 44)
+    _run(TimedBroker(clock), clock)                       # 開關關著
+    assert clock.now().time() == time(8, 45, 5)
+
+    clock = FakeClock(8, 44)
+    no_trade = TimedBroker(clock)
+    no_trade.get_open_prices = lambda expected_trading_day=None: OpenPrices(
+        tx=42300, mtx=42298, tmf=42310)                   # 大台夾在中間 → 不動作
+    outcome, _ = _run(no_trade, clock, cfg=make_config(**ORDERING))
+    assert outcome.signal == NO_TRADE
+    assert no_trade.orders == []
+    assert clock.now().time() == time(8, 45, 5)
+
+
+def test_the_cutoff_is_checked_at_0846_not_when_the_signal_was_decided():
+    """界線比的是**真的要送單**的那一刻。界線若設在 08:46 之前，等到 08:46 就已經過了——不下單。
+
+    出貨設定的界線一定晚於 08:46（`test_schedule_matches_timetable.py` 守著）；
+    這裡只確認等待排在時間關卡之前，沒有讓一筆過了界線的單溜出去。
+    """
+    clock = FakeClock(8, 44)
+    broker = TimedBroker(clock)
+    _, notifier = _run(broker, clock, cfg=make_config(entry_cutoff=time(8, 45, 30), **ORDERING))
+    assert broker.orders == []
+    assert "08:46:00" in notifier.text
 
 
 def test_order_preparation_is_skipped_when_auto_order_is_off():

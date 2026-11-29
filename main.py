@@ -2,7 +2,7 @@
 
 依 ADR-0001，本程式由排程各叫醒一次、跑完就結束，不是常駐服務。
 
-    python main.py entry    08:44 起跑，開盤前準備好，08:45:05 讀開盤價後立刻進場（ADR-0006）
+    python main.py entry    08:44 起跑，開盤前準備好，08:45:05 讀開盤價、發訊號，08:46 送單（ADR-0006、0007）
     python main.py exit     13:40 出場（結算日 13:30）
 
 兩班是**獨立的執行**，中間靠狀態檔溝通。早上那班異常結束時，
@@ -129,9 +129,10 @@ def _notify_if_enabled(config: Config, notify, payload) -> bool:
 # 進場的時間表（2026-11-23 實測後定案，理由見 ADR-0006）
 #
 #   08:44      排程叫醒 → 登入、查商品清單、訂閱報價、準備下單（實測約 9 秒）
-#   08:45:05   第一次讀開盤價 → 拿齊就算訊號、發報、下單
+#   08:45:05   第一次讀開盤價 → 拿齊就算訊號、發報、寫觀測
 #   ～08:46    沒拿齊就每 1 秒重讀
-#   08:46      還沒拿齊 → 重新連報價主機一次，之後每 10 秒重讀
+#   08:46      送單（2026-11-30 起，ADR-0007；之後才拿齊就拿到就送）
+#              還沒拿齊 → 重新連報價主機一次，之後每 10 秒重讀
 #   界線       設定檔的 `order.entry_cutoff`（08:50）：拿不到開盤價就放棄，
 #              過了它也不下單——**同一個時間管兩件事**（使用者 2026-11-23 決定合併）
 #
@@ -139,6 +140,9 @@ def _notify_if_enabled(config: Config, notify, payload) -> bool:
 # 每秒重讀沒有負擔：讀的是訂閱後推進本機元件的資料，不會打到群益的伺服器。
 # ─────────────────────────────────────────────────────────────
 FIRST_READ_AT = clock(8, 45, 5)
+# 送單時刻（2026-11-25 使用者決定，ADR-0007）。讀價與發訊號照舊在 08:45:05，
+# 單等到這一刻才送；08:46 之後才拿到開盤價就不等，拿到就送。
+ORDER_AT = clock(8, 46)
 FAST_RETRY_SECONDS = 1
 # 從第一次讀算起 55 秒——08:45:05 開始讀的話就是到 08:46:00
 FAST_RETRY_WINDOW_SECONDS = 55
@@ -264,6 +268,15 @@ def _fetch_open_prices(broker, clk, today: date, cutoff: clock | None,
 
 
 _SIDE_BY_SIGNAL = {strategy.LONG: BUY, strategy.SHORT: SELL}
+
+
+def _wait_for_order_time(clk, today: date) -> None:
+    """等到 `ORDER_AT` 再送單；已經過了（開盤價晚到、補跑）就不等。"""
+    order_at = datetime.combine(today, ORDER_AT)
+    wait = (order_at - clk.now()).total_seconds()
+    if wait > 0:
+        logger.info("等到 %s 送單", ORDER_AT.strftime("%H:%M:%S"))
+        clk.sleep(wait)
 
 
 def _place_entry_order(
@@ -554,7 +567,7 @@ def _run_strategy(
     observations_path: str,
 ) -> EntryOutcome:
     """進場流程：登入 → 查商品清單 → 訂閱報價、準備下單（都在開盤前）
-    → 08:45:05 取開盤價（含重試）→ 算訊號 → 發報 → 寫觀測 → 下單。
+    → 08:45:05 取開盤價（含重試）→ 算訊號 → 發報 → 寫觀測 → 等到 08:46 → 下單。
 
     `notify` 是一個吃 payload、回傳是否成功的可呼叫物件。
 
@@ -778,6 +791,12 @@ def _run_strategy(
         # 讀不懂就不知道帳上有沒有部位，這時候下單可能變成加倉或反向新倉。
         # 不確定的時候什麼都不做，比猜一個好。
         return failed(f"狀態檔異常，未下單：{state_error}")
+
+    # 等到送單時刻（ADR-0007）。訊號與觀測已經在上面做完——等的只有送單。
+    # 不會送單的日子（開關關著、不動作）不等，直接結束。
+    # 位置在時間關卡**之前**：界線比的是真正要送單的那一刻。
+    if config.auto_order_enabled and result.signal in _SIDE_BY_SIGNAL:
+        _wait_for_order_time(clk, today)
 
     # ⚠️ **時間關卡。** 排程設了「錯過就補跑」，而這個程式沒有時鐘——
     #    停電或 Windows 強制更新重開之後，這一班會在電腦回來的那一刻觸發，
@@ -1305,7 +1324,7 @@ def main(argv=None) -> int:
 
     # 日期與時刻**一起取**，而且只取這一次。分兩次呼叫的話，跨午夜那一瞬間
     # 會拿到互相矛盾的兩個值。日期與起跑時刻從這裡當參數傳進流程；
-    # 進場另外需要一個會走的時鐘（等到 08:45:05、重試到 entry_cutoff，ADR-0006）。
+    # 進場另外需要一個會走的時鐘（等到 08:45:05、重試到 entry_cutoff、等到 08:46 送單，ADR-0006、0007）。
     started = datetime.now()
     today = started.date()
     if args.stage == "entry":

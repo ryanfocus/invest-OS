@@ -13,10 +13,13 @@ SPEC 的「既有前例」要求這種「設定與程式常數不漂移」比照
 
 import pathlib
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import main
 import settings as settings_module
+from broker import SELL
+from notifiers.discord import build_stale_position_payload
+from state import UNCERTAIN, UNCERTAIN_ENTRY, PositionRecord
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCHEDULE = ROOT / "tools" / "setup_schedule.ps1"
@@ -50,6 +53,33 @@ def test_the_shipped_cutoff_leaves_time_to_retry_after_the_first_read():
     cutoff = settings_module.load().entry_cutoff
     assert cutoff is not None
     assert cutoff > main.FIRST_READ_AT
+
+
+def test_the_order_goes_out_after_the_first_read_and_before_the_shipped_cutoff():
+    """送單時刻（ADR-0007）夾在第一次讀價與界線之間。
+
+    早於第一次讀價就等於沒有等；界線早於送單時刻的話，每天等到 08:46 都已經過界線——
+    訊號照發，單永遠不會送出去。
+    """
+    cutoff = settings_module.load().entry_cutoff
+    assert main.FIRST_READ_AT < main.ORDER_AT < cutoff
+
+
+def test_the_alert_names_the_window_the_entry_order_actually_goes_out_in():
+    """叫人去 APP 找早上那筆委託時給的時段，要跟著送單時刻與界線走。
+
+    告警文字在 notifiers 裡，那裡不能 import main（會循環），只能靠這條測試對齊。
+    時段講錯的話，人會在委託查詢裡找不到那一筆。
+    """
+    record = PositionRecord(
+        trading_day=20261130, product="TM0000AM", order_code="TM2612",
+        contract_month="202612", side=SELL, lots=None, requested_lots=1,
+        last_trading_day=20261216, status=UNCERTAIN, uncertain_stage=UNCERTAIN_ENTRY,
+        order_seq="",
+    )
+    text = build_stale_position_payload(record, date(2026, 12, 1))["content"]
+    cutoff = settings_module.load().entry_cutoff
+    assert f"{main.ORDER_AT:%H:%M}～{cutoff:%H:%M}" in text, text
 
 
 def test_the_exit_time_the_entry_run_assumes_is_the_scheduled_one():

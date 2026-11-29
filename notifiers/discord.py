@@ -40,9 +40,10 @@ _DEADLINE = "請在 13:45 日盤收盤前送出；來不及就在夜盤（15:00 
 # 出場那班的告警送到之後，那些口數就記成交給使用者（`handed_over`），所以這句是真的。
 _HANDED_OVER = "這則只發一次，程式不會再處理這幾口（重跑出場也不會送單）。"
 # 叫人在券商 APP 的委託查詢裡找早上那一筆時給的時段（沒有委託序號才用得到）。
-# 2026-11-23 起進場單在開盤價一到就送（約 08:45:06），最晚到 `entry_cutoff`（08:50），
-# 見 docs/adr/0006-entry-at-open.md。改進場時間表時這裡要跟著改。
-_ENTRY_ORDER_TIME = "08:45～08:50 之間"
+# 2026-11-30 起進場單在 08:46 送（`main.ORDER_AT`，開盤價晚到就拿到才送），最晚到
+# `entry_cutoff`（08:50），見 docs/adr/0007-order-at-0846.md。
+# 這裡不 import main（會循環）；與時間表不漂移由 tests/test_schedule_matches_timetable.py 守著。
+_ENTRY_ORDER_TIME = "08:46～08:50 之間"
 
 
 def _contract(record) -> str:
