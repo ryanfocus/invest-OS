@@ -68,6 +68,7 @@ from notifiers.discord import (
     build_exit_state_broken_payload,
     build_exit_switched_off_payload,
     build_exit_unknown_payload,
+    build_entry_state_broken_payload,
     build_entry_too_late_payload,
     build_stale_position_payload,
     build_fill_unknown_payload,
@@ -275,29 +276,19 @@ _SIDE_BY_SIGNAL = {strategy.LONG: BUY, strategy.SHORT: SELL}
 
 
 def _place_entry_order(
-    config: Config, broker, signal: str, contracts: dict, today: date, state_path: str
-):
-    """依訊號送出進場委託，成交後寫入狀態檔。
+    config: Config, broker, side: str, contracts: dict, today: date, state_path: str
+) -> OrderResult:
+    """送出 `side` 方向的進場委託，成交後寫入狀態檔。
 
     ⚠️ **這是整個系統唯一會動到錢的地方。**
 
-    兩道關卡在這裡：自動下單開關關閉、訊號是不動作。
-
-    另外三道在呼叫端：**今天已經進過場**、**狀態檔讀不懂**（都在 `run_entry`
-    的更前面——依 SPEC 的進場流程，重複執行保護是第 2 步，排在登入與發報之前；
-    放到這裡才檢查的話，重跑會再發一則一模一樣的 Discord），以及
-    **這一班太晚了**（在 `_run_strategy` 呼叫這裡的前一行，位置刻意排在
-    發報與觀測之後，那兩件事不該因為晚了而消失）。
+    要不要送，全部在呼叫端決定好才走到這裡：**今天已經進過場**、**狀態檔讀不懂**
+    （都在 `run_entry` 的更前面——依 SPEC 的進場流程，重複執行保護是第 2 步，排在登入
+    與發報之前；放到這裡才檢查的話，重跑會再發一則一模一樣的 Discord）、**開關關著或
+    訊號不動作**（`_run_strategy` 算一次 `side`，2026-11-30 起不再在這裡重問），以及
+    **這一班太晚了**（呼叫這裡的前一段，位置刻意排在發報與觀測之後，那兩件事不該因為
+    晚了而消失）。
     """
-    if not config.auto_order_enabled:
-        logger.info("自動下單已關閉，只發訊號")
-        return None
-
-    side = _SIDE_BY_SIGNAL.get(signal)
-    if side is None:
-        logger.info("訊號為不動作，不送出委託")
-        return None
-
     contract = contracts[config.order_product]
     if contract.has_expired(today):
         # 下單代碼是「商品代號＋月份兩碼」的形式，群益在該月過期時會自動改送
@@ -780,17 +771,34 @@ def _run_strategy(
         contracts=contracts, is_settlement_day=settlement,
     )
 
+    # **今天會不會送單，在這裡決定一次**（2026-11-30）。後面的等待、時間關卡、送單都照它走。
+    # 原本開關與方向在四個地方各問一次，於是本來就不會下單的日子也發過「下單失敗」
+    # （狀態檔讀不懂）與「這班太晚了」（補跑＋不動作）。
+    side = _SIDE_BY_SIGNAL.get(result.signal) if config.auto_order_enabled else None
+
     if state_error:
         # 讀不懂就不知道帳上有沒有部位，這時候下單可能變成加倉或反向新倉。
-        # 不確定的時候什麼都不做，比猜一個好。
-        return failed(f"狀態檔異常，未下單：{state_error}")
+        # 不確定的時候什麼都不做，比猜一個好。本來就不會下單的日子也要講：
+        # 壞掉的檔案可能藏著前一天沒平的部位，而上面的「沒有收掉」提醒因此發不出來。
+        reason = f"狀態檔異常，未下單：{state_error}"
+        logger.error("%s", reason)
+        _send(build_entry_state_broken_payload(state_error, today, would_order=side is not None))
+        return EntryOutcome(
+            signal=result.signal, opens=opens, notified=notified, exit_code=1,
+            failure=reason, contracts=contracts, is_settlement_day=settlement,
+        )
+
+    if side is None:
+        logger.info("自動下單已關閉，只發訊號" if not config.auto_order_enabled
+                    else "訊號為不動作，不送出委託")
+        return EntryOutcome(
+            signal=result.signal, opens=opens, notified=notified, exit_code=0,
+            contracts=contracts, is_settlement_day=settlement,
+        )
 
     # 等到送單時刻（ADR-0007）。訊號與觀測已經在上面做完——等的只有送單。
-    # 不會送單的日子不等，直接結束：開關關著、狀態檔讀不懂（上面已經返回）、
-    # 訊號沒有方向（不動作；與 `_place_entry_order` 用同一張 `_SIDE_BY_SIGNAL` 判斷）。
     # 位置在時間關卡**之前**：界線比的是真正要送單的那一刻。
-    if config.auto_order_enabled and result.signal in _SIDE_BY_SIGNAL:
-        _sleep_until(clk, today, ORDER_AT, "送單")
+    _sleep_until(clk, today, ORDER_AT, "送單")
 
     # ⚠️ **時間關卡。** 排程設了「錯過就補跑」，而這個程式沒有時鐘——
     #    停電或 Windows 強制更新重開之後，這一班會在電腦回來的那一刻觸發，
@@ -803,8 +811,8 @@ def _run_strategy(
     #    位置是刻意的：**在下單之前，在發報與觀測之後**。訊號是主要產出，
     #    而觀測記錄是既成事實（開盤價確實長那樣），兩者都不該因為晚了而消失。
     #
-    #    只在開關開著時才擋。關著的時候本來就不會送單，這時候再發一則
-    #    「太晚了沒下單」只是噪音——它描述的是一件不會發生的事。
+    #    只擋真的要送的單（開關開著、訊號有方向；上面不會送單的日子已經返回）。
+    #    本來就不會送單的日子再發一則「太晚了沒下單」只是噪音——它描述的是一件不會發生的事。
     #    `entry_cutoff is None` 代表使用者刻意關掉了這道關卡（設定裡寫 `none`）。
     #    關掉的後果寫在設定檔裡；這裡照他的話做，不再自己加保險。
     #
@@ -814,8 +822,7 @@ def _run_strategy(
     #    這個界線同時也是取開盤價的放棄時刻（`_give_up_time`）——一個時間管兩件事，
     #    設定檔裡只有一個數字要改（2026-11-23 與使用者決定合併）。
     sending_at = clk.now().time()
-    if (config.auto_order_enabled and config.entry_cutoff is not None
-            and sending_at > config.entry_cutoff):
+    if config.entry_cutoff is not None and sending_at > config.entry_cutoff:
         # 時刻寫到秒：界線就在重試的盡頭，「08:50 才要下單，已過 08:50」會讓人看不懂
         reason = (f"這班在 {sending_at.strftime('%H:%M:%S')} 才要下單，"
                   f"已過 {config.entry_cutoff.strftime('%H:%M')} 的界線，未下單")
@@ -829,7 +836,7 @@ def _run_strategy(
 
     try:
         order = _place_entry_order(
-            config, broker, result.signal, contracts,
+            config, broker, side, contracts,
             today=today, state_path=state_path,
         )
     except FillUnknown as exc:
@@ -850,7 +857,7 @@ def _run_strategy(
         # 少了這一條，例外會逃出去而使用者只看到訊號、以為單下好了。
         return failed(f"下單時發生非預期錯誤（{type(exc).__name__}）：{exc}")
 
-    if order is not None and order.filled_lots <= 0:
+    if order.filled_lots <= 0:
         # **送出了但 0 口成交。** OS 今天沒有部位，下午那班也不會動作——
         # 而使用者手上只有早上那則訊號，自然以為已經進場。原本這裡只記一行 log
         # 並以 0 結束（2026-11-23 檢視時發現），現在一定要講出來。

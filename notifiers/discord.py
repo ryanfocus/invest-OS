@@ -106,6 +106,33 @@ def build_order_failed_payload(reason: str, trading_date: date) -> dict:
     return {"content": "\n".join(lines)}
 
 
+def build_entry_state_broken_payload(reason: str, trading_date: date, *,
+                                     would_order: bool) -> dict:
+    """進場時狀態檔讀不懂。純函式，無 I/O。
+
+    刻意不用「下單失敗」那則（2026-11-30 起）：那則的意思是「送不出去」，而這裡是
+    **還沒送就停手**——讀不懂就不知道帳上有沒有 OS 的部位，下單可能變成加倉或反向新倉。
+    本來就不會下單的日子（開關關著、訊號不動作）更不該說「下單失敗」，但仍然要講：
+    壞掉的檔案可能藏著前一天沒平的部位，而早上的「沒有收掉」提醒也因此發不出來。
+
+    不叫人現在做任何事：13:40 出場那班會讀到同一個壞檔，那一則
+    （`build_exit_state_broken_payload`）寫明怎麼找 OS 原本的部位。
+    """
+    did = ("今天的訊號有方向，但**沒有下單**——不知道帳上有沒有 OS 的部位，"
+           "下單可能變成加倉或反向新倉。" if would_order
+           else "今天本來就不會下單（自動下單關著，或訊號是不動作）。")
+    lines = [
+        f"{trading_date.strftime('%Y/%m/%d')} OS",
+        "⚠️ **狀態檔讀不懂**",
+        f"原因：{reason}",
+        "",
+        did,
+        "現在不用在券商 APP 做任何事。13:40 出場那班也會讀不到，屆時會再發一則，"
+        "寫明怎麼找出 OS 原本記的部位。",
+    ]
+    return {"content": "\n".join(lines)}
+
+
 def build_order_not_filled_payload(product: str, lots: int, trading_date: date) -> dict:
     """委託送出了，但確認 **0 口成交**。純函式，無 I/O。
 
