@@ -381,7 +381,6 @@ class CapitalBroker:
         code = self._center.SKCenterLib_LoginSetQuote(self._user_id, self._password, "Y")
         if code not in (0, _LOGIN_ALREADY):
             raise LoginFailed(self._message(code))
-        self._logged_in = True
         if code == _LOGIN_ALREADY:
             logger.info("群益已是登入狀態（%s）", self._message(code))
         else:
@@ -390,6 +389,9 @@ class CapitalBroker:
         # 聲明書狀態是登入後非同步查回來的，沒等它就連報價主機會拿到 2018
         self._center.SKCenterLib_RequestAgreement(self._user_id)
         self._pump_for(2.0)
+        # 最後才記：上面任何一步拋出例外，下一次 login() 會從頭再做一次
+        # （那時群益回 2003，照樣算登入成功，聲明書也會再查一次）。
+        self._logged_in = True
 
     def _ensure_quote_connection(self) -> None:
         """連上報價主機並訂閱三個商品。失敗一律 QuoteNotReady——這些都值得重試。"""
@@ -413,7 +415,7 @@ class CapitalBroker:
 
         市場別 2 = 期貨（0 上市、1 上櫃、3 選擇權）。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise ProductListUnavailable("尚未登入")
 
         self._ensure_quote_connection()
@@ -497,7 +499,7 @@ class CapitalBroker:
         ⚠️ **事件接收端用完就放掉。** 它只在這條路上存在，不會留在每天下單的
         那條路徑上——那條路是唯一會動到錢的地方，不該為了一個查詢功能多掛東西。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise LoginFailed("尚未登入")
 
         import comtypes.client
@@ -610,7 +612,7 @@ class CapitalBroker:
         說成「確定沒有部位」的話，上層不會寫狀態檔，13:40 那班會以為今天沒進場。
         見 tests/test_post_send_failures.py。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise OrderFailed("尚未登入")
 
         self._ensure_order_ready()
@@ -740,7 +742,7 @@ class CapitalBroker:
         等不到三個都到齊**不算失敗**：開盤前有的商品可能就是還沒有更新，
         讀到 0 時取開盤價那一段會重試。失敗（連不上、訂閱被拒）一律 QuoteNotReady。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise QuoteNotReady("尚未登入")
         self._ensure_quote_connection()
         if self._subscribed:
@@ -768,7 +770,7 @@ class CapitalBroker:
         連線真的斷了的時候，繼續試是對的。代價是每次最多卡住連線逾時加訂閱等待
         （約 45 秒），所以最後一次可能超過界線幾十秒才放棄；過了界線不下單，沒有資金風險。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise QuoteNotReady("尚未登入")
         try:
             self._quote.SKQuoteLib_LeaveMonitor()
@@ -787,7 +789,7 @@ class CapitalBroker:
         未就緒或數值不合理時 raise QuoteNotReady——判定邏輯與假 broker 共用
         （`broker.build_open_prices`），所以兩者行為一致不靠自律。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise QuoteNotReady("尚未登入")
 
         if not self._subscribed:

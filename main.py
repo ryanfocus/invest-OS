@@ -1103,7 +1103,7 @@ def run_exit(
     attempts = EXIT_RETRY_ATTEMPTS
 
     # 登入放在重試迴圈**外面**：重試的是委託，不是身分驗證。
-    # 而且真正的 login() 會重新驗證憑證並等聲明書，每次重試都做一遍很浪費。
+    # 早上不確定、剛查過成交的話這裡已經登入過，`login()` 會直接回來（2026-11-30 以前會失敗）。
     try:
         broker.login()
     except Exception as exc:  # noqa: BLE001

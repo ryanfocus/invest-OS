@@ -29,7 +29,6 @@ from state import (
     StateCorrupted,
     read_position,
     write_position,
-    UNCERTAIN_ENTRY,
 )
 
 RECORD = PositionRecord(
@@ -238,6 +237,16 @@ def test_a_file_that_still_has_the_retired_position_type_reads_fine(tmp_path):
     path.write_text(json.dumps({**RECORD.__dict__, "entry_position_type": "N"}),
                     encoding="utf-8")
     assert read_position(path=str(path)) == RECORD
+
+
+def test_no_field_in_use_is_on_the_retired_list():
+    """退役清單上的名字讀到就丟掉。列了一個還在用的欄位，它就每次都讀不回來——
+    例如 `handed_over`：丟掉它，交給使用者平過的口數隔天會再叫人平一次。"""
+    from dataclasses import fields
+
+    from state import _RETIRED_FIELDS
+
+    assert not _RETIRED_FIELDS & {f.name for f in fields(PositionRecord)}
 
 
 # --- 原子寫入 ---

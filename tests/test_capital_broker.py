@@ -11,6 +11,9 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
+from broker import LoginFailed
 from conftest import REPO_ROOT
 
 
@@ -71,15 +74,21 @@ def test_capital_broker_exposes_the_expected_entry_point():
 class _StubCenter:
     """群益的登入元件：依序回 `codes`，用完重複最後一個。"""
 
-    def __init__(self, *codes):
+    def __init__(self, *codes, agreement_error=None):
         self._codes = list(codes)
+        self._agreement_error = agreement_error
         self.login_calls = 0
+        self.agreement_calls = 0
 
     def SKCenterLib_LoginSetQuote(self, user_id, password, quote):
         self.login_calls += 1
         return self._codes.pop(0) if len(self._codes) > 1 else self._codes[0]
 
     def SKCenterLib_RequestAgreement(self, user_id):
+        self.agreement_calls += 1
+        if self._agreement_error is not None:
+            error, self._agreement_error = self._agreement_error, None
+            raise error
         return 0
 
     def SKCenterLib_GetReturnCodeMessage(self, code):
@@ -95,17 +104,9 @@ def _login_broker(center):
     return broker
 
 
-def test_logging_in_a_second_time_is_not_a_failure():
-    """**查完成交再送單**的那條出場路徑就是這樣叫的。"""
-    center = _StubCenter(0, 2003)
-    broker = _login_broker(center)
-
-    broker.login()
-    broker.login()
-
-
-def test_a_second_login_does_not_go_back_to_the_broker():
-    """已經登入就直接回來：再驗一次只會拿到 2003，還要多等一次聲明書。"""
+def test_a_second_login_returns_without_going_back_to_the_broker():
+    """**查完成交再送單**的那條出場路徑就是這樣叫的。
+    再驗一次只會拿到 2003，還要多等一次聲明書。"""
     center = _StubCenter(0)
     broker = _login_broker(center)
 
@@ -124,10 +125,6 @@ def test_already_logged_in_counts_as_logged_in():
 
 def test_a_rejected_login_still_fails_and_is_tried_again_next_time():
     """被拒照舊 `LoginFailed`；而且**失敗不能被記成已登入**，下一次要真的再登入。"""
-    import pytest
-
-    from broker import LoginFailed
-
     center = _StubCenter(1097, 0)
     broker = _login_broker(center)
 
@@ -136,3 +133,32 @@ def test_a_rejected_login_still_fails_and_is_tried_again_next_time():
     broker.login()
 
     assert center.login_calls == 2
+
+
+def test_a_login_interrupted_after_the_broker_said_yes_is_finished_next_time():
+    """驗證過了、查聲明書時出錯 → 下一次從頭做：群益回 2003 照樣算成功，聲明書再查一次。
+
+    在查完聲明書之前就記成已登入的話，下一次會直接回來，沒等聲明書就去連報價主機（2018）。
+    """
+    center = _StubCenter(0, 2003, agreement_error=OSError("COM 呼叫失敗"))
+    broker = _login_broker(center)
+
+    with pytest.raises(OSError):
+        broker.login()
+    broker.login()
+
+    assert center.login_calls == 2
+    assert center.agreement_calls == 2
+
+
+def test_methods_that_need_a_login_refuse_after_a_rejected_one():
+    """「尚未登入」看的是真的登入成功了沒有，不是 COM 物件建好了沒有——
+    被拒之後元件已經建好，只看那個的話會一路往下走。"""
+    from broker import QuoteNotReady
+
+    broker = _login_broker(_StubCenter(1097))
+    with pytest.raises(LoginFailed):
+        broker.login()
+
+    with pytest.raises(QuoteNotReady, match="尚未登入"):
+        broker.subscribe_quotes()

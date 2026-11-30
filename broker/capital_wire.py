@@ -129,6 +129,7 @@ _REPLY_KEYNO, _REPLY_MARKET, _REPLY_TYPE, _REPLY_ERR, _REPLY_QTY = 0, 1, 2, 3, 2
 #    帳戶交易同一個合約之後，它說不出 OS 自己做了什麼。2026-08-25～11-15 曾拿它比對
 #    進出場兩筆，11-30 連解析一起拿掉。欄位的實測記錄在 tests/test_reply_parsing.py
 #    與 tests/fixtures/onnewdata-crossing-zero-2026-08-24.txt。
+
 _MARKET_FUTURES_REPLY = "TF"
 _REPLY_TYPES = frozenset("NCUPDBS")     # N委託 C取消 U改量 P改價 D成交 B改價改量 S動態退單
 _REPLY_FILLED = "D"        # 成交
