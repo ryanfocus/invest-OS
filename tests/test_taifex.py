@@ -74,3 +74,33 @@ def test_the_query_date_is_formatted_the_way_taifex_wants(monkeypatch):
     monkeypatch.setattr(taifex, "fetch_ohlc", fake)
     taifex.fetch_official_opens(20260801)
     assert seen == ["2026/08/01"] * 3
+
+
+# --- 錯誤頁不是「查無資料」（2026-11-30）---
+#
+# 2026-10-14、10-21、10-22 對帳三次被當成「期交所還沒公布」而跳過，其實資料早就公布了：
+# 期交所那幾次卡了約 40 秒才回、回的不是 CSV。原本這兩種都回 None，對帳分不出來。
+# 2026-11-30 實測：真的查無資料（還沒公布、休市日）時回的是**只有標題列的 CSV**。
+
+_HEADER = ("交易日期,契約,到期月份(週別),開盤價,最高價,最低價,收盤價,漲跌價,漲跌%,成交量,結算價,"
+           "未沖銷契約數,最後最佳買價,最後最佳賣價,歷史最高價,歷史最低價,是否因訊息面暫停交易,"
+           "交易時段,價差對單式委託成交量\r\n")
+
+
+def _respond(monkeypatch, text: str):
+    class _Resp:
+        content = text.encode("ms950")
+
+    monkeypatch.setattr(taifex.requests, "post", lambda *a, **kw: _Resp())
+
+
+def test_a_header_only_answer_means_no_data_yet(monkeypatch):
+    _respond(monkeypatch, _HEADER)
+    assert taifex.fetch_ohlc("TMF", "2026/12/01") is None
+
+
+def test_an_answer_that_is_not_the_csv_is_an_error_not_no_data(monkeypatch):
+    """錯誤頁要拋例外——對帳把例外記成「取官方資料失敗」，隔天會再對那一天。"""
+    _respond(monkeypatch, "<html><body>系統忙碌中</body></html>")
+    with pytest.raises(taifex.TaifexUnavailable):
+        taifex.fetch_ohlc("TMF", "2026/11/30")

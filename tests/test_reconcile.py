@@ -331,3 +331,90 @@ def _at(day: int) -> Observation:
 
 def _signal(signal: str) -> Observation:
     return Observation(**{**OBS.__dict__, "signal": signal})
+
+
+# --- 漏掉的日子要補對（2026-11-30）---
+#
+# 原本每天只對「今天之前最近的那一筆」。期交所剛好出錯的那天被跳過之後，隔天最近的
+# 那一筆已經換成新的一天——10-13、10-20、10-21 就這樣從來沒對過。現在對完的日子記在
+# 觀測檔旁邊（`reconciled.txt`），每天把最近 5 筆觀測裡還沒對過的都對一次。
+
+
+class _Fetcher:
+    """記下被問了哪幾天；`fail_on` 裡的日子拋例外（期交所出錯）。"""
+
+    def __init__(self, official=OFFICIAL, fail_on=()):
+        self.days: list = []
+        self._official = official
+        self._fail_on = set(fail_on)
+
+    def __call__(self, day):
+        self.days.append(day)
+        if day in self._fail_on:
+            raise RuntimeError("期交所回的不是 CSV")
+        return self._official
+
+
+def _reconcile(tmp_path, today, fetch, notifier=None):
+    return run_reconciliation(
+        today=today, notify=notifier or RecordingNotifier(), fetch_official=fetch,
+        path=path(tmp_path), discord_enabled=True,
+    )
+
+
+def _observe(tmp_path, *days):
+    for day in days:
+        append_observation(_at(day), path=path(tmp_path))
+
+
+def test_a_day_skipped_because_taifex_failed_is_checked_on_a_later_run(tmp_path):
+    _observe(tmp_path, 20260817, 20260818)
+    _reconcile(tmp_path, 20260819, _Fetcher(fail_on={20260817, 20260818}))
+    _observe(tmp_path, 20260819)
+
+    later = _Fetcher()
+    outcome = _reconcile(tmp_path, 20260820, later)
+
+    assert later.days == [20260817, 20260818, 20260819], "漏掉的日子由舊到新補對"
+    assert outcome.checked_days == (20260817, 20260818, 20260819)
+
+
+def test_a_day_already_checked_is_not_asked_again(tmp_path):
+    """對過的不再對：不多打期交所，對不上的那天也不會每天再發一次告警。"""
+    _observe(tmp_path, 20260817)
+    notifier = RecordingNotifier()
+    _reconcile(tmp_path, 20260818, _Fetcher({**OFFICIAL, "mtx": 1.0}), notifier)
+    assert len(notifier.sent) == 1
+
+    again = _Fetcher({**OFFICIAL, "mtx": 1.0})
+    outcome = _reconcile(tmp_path, 20260818, again, notifier)
+    assert again.days == []
+    assert len(notifier.sent) == 1, "同一天的不一致只講一次"
+    assert outcome.checked_days == ()
+
+
+def test_not_published_yet_is_asked_again_next_time(tmp_path):
+    _observe(tmp_path, 20260817)
+    _reconcile(tmp_path, 20260818, _Fetcher(official=None))
+    later = _Fetcher()
+    _reconcile(tmp_path, 20260819, later)
+    assert later.days == [20260817]
+
+
+def test_taifex_trouble_stops_the_catch_up_for_today(tmp_path):
+    """期交所出錯就今天先停，不一天一天地繼續撞（每次可能卡 40 秒以上）。"""
+    _observe(tmp_path, 20260817, 20260818, 20260819)
+    fetch = _Fetcher(fail_on={20260817})
+    outcome = _reconcile(tmp_path, 20260820, fetch)
+    assert fetch.days == [20260817]
+    assert outcome.checked_days == ()
+    assert "取官方資料失敗" in outcome.skipped
+
+
+def test_the_catch_up_only_looks_at_the_last_five_observations(tmp_path):
+    """有上限：開機補跑、檔案剛建立時，不會一次去問幾十天。"""
+    days = [20260803, 20260804, 20260805, 20260806, 20260807, 20260810, 20260811, 20260812]
+    _observe(tmp_path, *days)
+    fetch = _Fetcher()
+    _reconcile(tmp_path, 20260813, fetch)
+    assert fetch.days == days[-5:]

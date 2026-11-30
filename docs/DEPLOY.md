@@ -176,6 +176,7 @@ powercfg /query SCHEME_CURRENT SUB_SLEEP    # 閒置待機、休眠都要是 0�
 ```
 state/
   observations.jsonl           每個交易日一行，隔日對帳的依據
+  reconciled.txt               哪幾天已經對過帳（沒帶過來只會把最近 5 天再對一次）
   open-price-samples.jsonl     群益 vs 期交所的比對樣本
   position.json                當天的部位（隔天就沒用了）
 ```

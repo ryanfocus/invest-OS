@@ -544,12 +544,13 @@ def run_entry(
             path=observations_path,
             discord_enabled=config.discord_enabled,
         )
-        if result.checked_day is None:
+        days = "、".join(str(d) for d in result.checked_days)
+        if not result.checked_days:
             logger.info("對帳略過：%s", result.skipped)
         elif result.mismatches:
-            logger.error("對帳：%s 有 %d 項不一致", result.checked_day, len(result.mismatches))
+            logger.error("對帳：%s 共 %d 項不一致", days, len(result.mismatches))
         else:
-            logger.info("對帳：%s 一致", result.checked_day)
+            logger.info("對帳：%s 一致", days)
 
         # 最後的最後：清掉超過保留期限的日誌。
         #
