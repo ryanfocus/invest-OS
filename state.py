@@ -122,12 +122,6 @@ class PositionRecord:
     # 不確定的是**哪一筆委託**（`UNCERTAIN_ENTRY` / `UNCERTAIN_EXIT`）。
     # 只有 status 為 UNCERTAIN 時才有值——見上方常數的說明。
     uncertain_stage: str = ""
-    # 券商說**早上那筆**對淨部位做了什麼：`N` 新倉、`O` 平倉。空字串是「不知道」。
-    #
-    # **只記錄，不拿來判斷。** 原本下午出場後拿它和出場那筆比，兩筆一樣就告警；
-    # 2026-11-15 拿掉了（PTS 在同一個帳戶交易同一個合約，倉別反映的是整個帳戶，
-    # 見 `main.run_exit`）。欄位留著：線上的狀態檔已經有它，人工對帳時也看得到。
-    entry_position_type: str = ""
     # **已交給使用者手動平**（2026-11-15）：一則寫明「買進／賣出 幾口」的告警確定送到了。
     # 之後程式不再對這些口數送單、也不再叫人平一次——使用者照第一則平過，重跑出場或
     # 隔天早上的提醒再叫他平，就是反向新倉（SPEC 使用者故事 46）。告警沒送到就不記，
@@ -225,6 +219,18 @@ class PositionRecord:
         return self.status == UNCERTAIN
 
 
+# 拿掉了、但線上的舊狀態檔還留著的欄位：讀到就丟掉。其他不認得的欄位仍然是「讀不懂」——
+# 那多半是新版程式寫的（退回舊版時）或手改打錯字，默默丟掉等於忽略一個可能很重要的值。
+#
+# 要拿掉一個欄位，就把它的名字加進來，**同一次改動**刪掉 `PositionRecord` 的欄位。
+# 只刪欄位的話，隔天讀到前一天寫的檔案就是 StateCorrupted。
+_RETIRED_FIELDS = frozenset({
+    # 2026-11-30 拿掉：券商回報早上那筆的倉別（N 新倉／O 平倉）。11-15 拿掉倉別比對後就沒人讀
+    # （PTS 在同一個帳戶交易同一個合約，倉別看的是整個帳戶，見 `main.run_exit`）。
+    "entry_position_type",
+})
+
+
 def read_position(path: str = STATE_PATH) -> PositionRecord | None:
     """讀出狀態檔。檔案不存在回 `None`，讀不懂則拋 `StateCorrupted`。"""
     if not os.path.exists(path):
@@ -239,6 +245,7 @@ def read_position(path: str = STATE_PATH) -> PositionRecord | None:
     if not isinstance(data, dict):
         raise StateCorrupted(f"狀態檔 {path} 的內容不是物件：{type(data).__name__}")
 
+    data = {k: v for k, v in data.items() if k not in _RETIRED_FIELDS}
     known = {f.name for f in fields(PositionRecord)}
     unexpected = set(data) - known
     if unexpected:

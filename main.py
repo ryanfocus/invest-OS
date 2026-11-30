@@ -393,8 +393,6 @@ def _place_entry_order(
             # 現在寫下來，13:40 就不必再連一次報價主機去查商品清單。
             last_trading_day=contract.last_trading_day,
             order_seq=result.order_seq,
-            # 只記錄、不拿來判斷，見 `state.PositionRecord`
-            entry_position_type=result.position_type,
         ),
         path=state_path,
     )

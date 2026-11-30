@@ -219,6 +219,27 @@ def test_file_missing_required_fields_raises(tmp_path):
         read_position(path=str(path))
 
 
+def test_a_field_nobody_knows_is_unreadable(tmp_path):
+    """不認得的欄位多半是新版程式寫的（退回舊版時）或手改打錯字——
+    默默丟掉等於忽略一個可能很重要的值。"""
+    path = tmp_path / "position.json"
+    path.write_text(json.dumps({**RECORD.__dict__, "handed_ovr": True}), encoding="utf-8")
+    with pytest.raises(StateCorrupted, match="不認得"):
+        read_position(path=str(path))
+
+
+def test_a_file_that_still_has_the_retired_position_type_reads_fine(tmp_path):
+    """**拿掉欄位不可以讓隔天「狀態檔讀不懂」。**
+
+    `entry_position_type`（券商回報的倉別）2026-11-30 拿掉，而線上每一份部位檔都有它。
+    退役的欄位讀到就丟掉；有它的檔案讀起來跟沒有一樣。
+    """
+    path = tmp_path / "position.json"
+    path.write_text(json.dumps({**RECORD.__dict__, "entry_position_type": "N"}),
+                    encoding="utf-8")
+    assert read_position(path=str(path)) == RECORD
+
+
 # --- 原子寫入 ---
 
 

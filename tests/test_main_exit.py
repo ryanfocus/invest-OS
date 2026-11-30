@@ -548,39 +548,6 @@ def test_the_unknown_exit_message_never_prints_a_placeholder_for_missing_lots():
     assert broker.orders == [], "不確定的出場單絕不可以再送一次"
 
 
-# --- 券商回報的倉別不拿來判斷 ---
-#
-# 2026-11-15 起拿掉「進出場的倉別必須相反」那項檢查。券商的倉別（N 新倉／O 平倉）是看
-# **整個帳戶的淨部位**判斷的。PTS 在同一個帳戶交易同一個微台合約，它的單夾在 OS 早上與下午
-# 兩筆之間，會改變 OS 這兩筆被標成什麼：一切正常也可能兩筆都是 N（誤報），出了事也可能
-# 一開一平（漏報）。
-#
-#     開盤前  使用者固定持有          +1
-#     08:45   PTS 賣 1                 0
-#     08:45   OS  賣 1                −1    OS 這筆：N
-#     13:25   PTS 買回 1               0
-#     13:40   OS  買回 1              +1    OS 這筆：N   ← 帳戶回到 +1，一切正常
-#
-# 這項檢查本來就只在 1 口時做（2 口以上券商會把一張單拆成平倉＋新倉而只回一個旗標，
-# 2026-09-02 誤報過）；口數設 2 的那段時間，它已經是關著的。
-#
-# 拿掉的代價：「早上那口在盤中被手動平掉，下午的反向委託開出一口沒人管的部位」不再被偵測。
-# 防它的是使用規則：盤中不要手動平 OS 的口數（docs/MESSAGES.md）。
-
-
-@pytest.mark.parametrize("lots", [1, 2])
-def test_the_brokers_position_flags_never_raise_an_alarm(lots):
-    """早上、下午兩筆都被券商標成新倉——PTS 的單夾在中間時，一切正常也會這樣。
-    照常出場、狀態檔記已出場，不發任何訊息。"""
-    outcome, notifier, broker = _run(
-        _record(lots=lots, requested_lots=lots, entry_position_type="N"),
-        broker=FakeBroker(position_type="N"))
-    assert len(broker.orders) == 1, "只送一筆，不重試"
-    assert outcome.exited is True
-    assert read_position(path=state_path()).exited is True
-    assert notifier.sent == [], f"倉別不該引發任何訊息：{notifier.text}"
-
-
 # ─────────────────────────────────────────────────────────
 # 出場那班的結局規則：**有東西要講 ⟺ 非零結束碼**
 # ─────────────────────────────────────────────────────────
