@@ -234,10 +234,10 @@ def walk_production_path(broker, account_events, redact) -> bool:
         return False
     _ok("報價主機連線完成")
 
-    _head("3. 下單前置路徑（CapitalBroker._ensure_order_ready）")
-    _info("初始化下單元件 → 連回報主機 → 查帳號")
+    _head("3. 下單前置路徑（CapitalBroker.prepare_order，正式程式開盤前做的那一步）")
+    _info("初始化下單元件 → 讀憑證 → 連回報主機 → 查帳號")
     try:
-        broker._ensure_order_ready()
+        broker.prepare_order()
     except OrderFailed as exc:
         _fail(redact(str(exc)))
         _info("→ 訊息本身會指出是三步中的哪一步")
@@ -460,12 +460,9 @@ def main() -> int:
     if args.show_account:
         _warn("已關閉遮罩，這次的輸出請勿外流")
 
-    config = settings.load()
-    broker = CapitalBroker(
-        user_id, password,
-        environment=config.capital_environment,
-        account=env_account,
-    )
+    # 📌 這裡原本還讀設定檔、傳 `environment=` 給 CapitalBroker——那兩者 2026-09-03
+    #    （設定檔瘦身）拿掉之後這支就跑不起來了，直到 2026-11-30 才發現（它不在測試範圍內）。
+    broker = CapitalBroker(user_id, password, account=env_account)
     account_events = _AccountEvents()
 
     try:
