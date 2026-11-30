@@ -418,3 +418,13 @@ def test_the_catch_up_only_looks_at_the_last_five_observations(tmp_path):
     fetch = _Fetcher()
     _reconcile(tmp_path, 20260813, fetch)
     assert fetch.days == days[-5:]
+
+
+def test_a_day_recorded_twice_is_asked_about_once(tmp_path):
+    """重跑會把同一天再寫一次（數字不同的話觀測檔本身就會拒絕）。同一天只問期交所一次。"""
+    append_observation(OBS, path=path(tmp_path))
+    append_observation(OBS, path=path(tmp_path))
+    fetch = _Fetcher()
+    outcome = _reconcile(tmp_path, 20260818, fetch)
+    assert fetch.days == [20260817]
+    assert outcome.checked_days == (20260817,)

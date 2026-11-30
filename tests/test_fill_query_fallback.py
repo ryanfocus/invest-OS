@@ -529,3 +529,35 @@ def test_rerunning_the_entry_stage_still_flags_an_uncertain_entry():
     )
     assert broker.orders == []
     assert "早上送出的委託" in notifier.text
+
+
+def test_an_entry_lookup_that_contradicts_the_fills_already_seen_is_not_trusted():
+    """進場也一樣：推播已看到 1 口成交、查詢卻說 0 口。原本會照單全收、清掉狀態檔——
+    那 1 口沒人管地進夜盤。兩邊打架就維持「不確定」，13:40 再查、查不到就叫人。"""
+    broker = FakeBroker(
+        script=[OPENS], contracts=CONTRACTS, query_result=0,
+        order_error=FillUnknown("逾時", order_seq="SEQ0000000001", known_filled=1),
+    )
+    run_entry(make_config(auto_order_enabled=True), today=D, broker=broker,
+              notify=RecordingNotifier(), sleep=lambda _s: None, now=ON_TIME,
+              state_path=state_path(), observations_path=observations_path(),
+              fetch_official=lambda day: None)
+    record = read_position(path=state_path())
+    assert record is not None and record.uncertain_entry
+
+
+def test_a_lookup_that_blows_up_on_exit_still_alerts():
+    """真的 broker 保證查詢不拋例外；萬一拋了，出場那班不可以以 traceback 收場而一則都不發。"""
+    class _Exploding(FakeBroker):
+        def query_filled_lots(self, **_kw):
+            raise RuntimeError("COM 呼叫失敗")
+
+    write_position(_confirmed_record(), path=state_path())
+    broker = _Exploding(order_error=FillUnknown("逾時", order_seq="EXIT_SEQ_1"))
+    notifier = RecordingNotifier()
+    outcome = run_exit(make_config(auto_order_enabled=True), today=D, broker=broker,
+                       notify=notifier, sleep=lambda _s: None, state_path=state_path())
+    assert outcome.exit_code == 1
+    assert "委託口數減掉成交口數" in notifier.text
+    assert len(broker.orders) == 1
+    assert read_position(path=state_path()).uncertain_exit is True

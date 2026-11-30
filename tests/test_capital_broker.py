@@ -171,43 +171,86 @@ def test_methods_that_need_a_login_refuse_after_a_rejected_one():
 # 要最先呼叫。
 
 
-class _LogPathCenter:
-    def __init__(self, code=0):
-        self.paths: list = []
-        self._code = code
+class _FakeCom:
+    """假的 comtypes：讓 `login()` 從頭走完（建元件、註冊事件、登入），記下每一步的先後。"""
 
-    def SKCenterLib_SetLogPath(self, path):
-        self.paths.append(path)
-        return self._code
+    def __init__(self, set_log_path_code=0):
+        self.calls: list = []
+        self._code = set_log_path_code
+        com = self
 
-    def SKCenterLib_GetReturnCodeMessage(self, code):
-        return ""
+        class _Center:
+            def SKCenterLib_SetLogPath(self, path):
+                com.calls.append(("SetLogPath", path))
+                return com._code
+
+            def SKCenterLib_LoginSetQuote(self, user_id, password, quote):
+                com.calls.append(("Login",))
+                return 0
+
+            def SKCenterLib_RequestAgreement(self, user_id):
+                return 0
+
+            def SKCenterLib_GetReturnCodeMessage(self, code):
+                return ""
+
+        self.center = _Center()
+
+    def install(self, monkeypatch):
+        import types
+
+        import broker.capital as capital
+
+        def create(kind, interface=None):
+            self.calls.append(("Create", kind))
+            return self.center if kind == "SKCenterLib" else object()
+
+        client = types.ModuleType("comtypes.client")
+        client.gen_dir = ""
+        client.GetModule = lambda path: None
+        client.CreateObject = create
+        client.GetEvents = lambda source, sink: object()
+        sk = types.ModuleType("comtypes.gen.SKCOMLib")
+        for name in ("SKCenterLib", "SKReplyLib", "SKQuoteLib", "SKOrderLib"):
+            setattr(sk, name, name)
+            setattr(sk, "I" + name, None)
+        gen = types.ModuleType("comtypes.gen")
+        gen.SKCOMLib = sk
+        comtypes = types.ModuleType("comtypes")
+        comtypes.client, comtypes.gen = client, gen
+        for name, module in (("comtypes", comtypes), ("comtypes.client", client),
+                             ("comtypes.gen", gen), ("comtypes.gen.SKCOMLib", sk)):
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(capital, "_resolve_dll_path", lambda: "SKCOM.dll")
 
 
-def test_component_logs_go_under_logs_capital():
-    import housekeeping
-
-    center = _LogPathCenter()
-    broker = _login_broker(center)
-    broker._redirect_component_logs()
-
-    expected = os.path.join(housekeeping.LOGS_PATH, "capital")
-    assert center.paths == [expected]
-    assert os.path.isdir(expected), "資料夾要先建好，元件不一定會自己建"
-
-
-def test_a_failed_redirect_does_not_stop_the_login():
-    """log 寫錯地方是個資保存期限的問題，不會讓交易出錯——為它賠掉整天不成比例。"""
-    broker = _login_broker(_LogPathCenter(code=999))
-    broker._redirect_component_logs()
-
-
-def test_the_redirect_is_the_first_thing_done_with_the_component():
-    """說明書 4-1-1 要求最先呼叫：建好登入元件之後、建其他元件與登入之前。"""
-    import inspect
-
+def _broker_on(fake, monkeypatch):
     from broker.capital import CapitalBroker
 
-    source = inspect.getsource(CapitalBroker._ensure_com)
-    redirect = source.index("self._redirect_component_logs()")
-    assert source.index("sk.SKCenterLib") < redirect < source.index("sk.SKReplyLib")
+    fake.install(monkeypatch)
+    broker = CapitalBroker("U1234", "pw")
+    broker._pump_for = lambda seconds: None
+    return broker
+
+
+def test_logging_in_points_the_component_logs_at_logs_capital_before_anything_else(monkeypatch):
+    """說明書 4-1-1：`SKCenterLib_SetLogPath` 要最先呼叫——建好登入元件之後、
+    建其他元件與登入之前。資料夾要先建好，元件不一定會自己建。"""
+    import housekeeping
+
+    fake = _FakeCom()
+    _broker_on(fake, monkeypatch).login()
+
+    expected = os.path.join(housekeeping.LOGS_PATH, "capital")
+    assert fake.calls[:3] == [("Create", "SKCenterLib"), ("SetLogPath", expected),
+                              ("Create", "SKReplyLib")]
+    assert ("Login",) in fake.calls
+    assert os.path.isdir(expected)
+
+
+def test_a_redirect_the_component_refuses_does_not_stop_the_login(monkeypatch):
+    """log 寫錯地方是個資保存期限的問題，不會讓交易出錯——為它賠掉整天不成比例。"""
+    fake = _FakeCom(set_log_path_code=999)
+    broker = _broker_on(fake, monkeypatch)
+    broker.login()
+    assert ("Login",) in fake.calls

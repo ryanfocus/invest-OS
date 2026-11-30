@@ -136,8 +136,11 @@ def run_reconciliation(
         logger.error("觀測記錄有 %d 行讀不懂：%s", len(damaged), damaged)
         _notify(notify, discord_enabled, lambda: _damage_payload(path, damaged))
 
-    # 同一天有兩筆（重跑）時以最後寫的為準。
-    by_day = {r.trading_day: r for r in records if r.trading_day < today}
+    # 同一天有兩筆（重跑）時只對一次，用第一筆（數字不同的話觀測檔寫入時就會拒絕）。
+    by_day: dict = {}
+    for r in records:
+        if r.trading_day < today:
+            by_day.setdefault(r.trading_day, r)
     if not by_day:
         logger.info("對帳略過：沒有 %s 之前的觀測記錄", today)
         return ReconcileOutcome(skipped="沒有可對帳的觀測記錄")

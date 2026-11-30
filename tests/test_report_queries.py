@@ -348,14 +348,6 @@ def test_a_solace_disconnect_during_the_day_is_seen():
     assert "3002" in events.connect_error
 
 
-def test_the_end_of_the_replay_is_recorded():
-    """連上時伺服器會先補送過去的回報，`OnComplete` 代表補完了（2026-11-07 實測）。"""
-    from broker.capital import _ReplyEvents
-    events = _ReplyEvents()
-    assert events.replay_complete is False
-    events.OnComplete("U123")
-    assert events.replay_complete is True
-
 
 # ─────────────────────────────────────────────────────────
 # M003（查無資料）與 M999（查詢錯誤）必須分得開

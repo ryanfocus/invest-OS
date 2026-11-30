@@ -154,8 +154,6 @@ class _ReplyEvents:
         # 樂觀的預設值等於沒有這個檢查。
         self.connected: bool | None = None
         self.connect_error = ""
-        # 連上時伺服器會先補送過去的回報，補完送 `OnComplete`（2026-11-07 實測）。
-        self.replay_complete = False
 
     def OnReplyMessage(self, bstrUserID, bstrMessages):
         return -1
@@ -181,7 +179,7 @@ class _ReplyEvents:
     OnDisconnect = OnSolaceReplyDisconnect
 
     def OnComplete(self, bstrUserID):
-        self.replay_complete = True
+        # 連上時伺服器會先補送過去的回報，補完送這個（2026-11-07 實測）。只記進 log。
         logger.info("回報回補完成")
 
 
@@ -299,11 +297,12 @@ class CapitalBroker:
         self._order_initialized = False
         self._cert_read = False
         self._reply_requested = False
-        # 券商回覆的原始存檔要寫到哪。可覆寫，讓測試用 tmp_path。
-        # ⚠️ 內容未遮罩（含期貨帳號）——`logs/` 在 .gitignore 內，
+        # `logs/`：券商回覆的原始存檔寫在這裡，群益元件自己的 log 寫在底下的 `capital/`。
+        # 可覆寫，讓測試用 tmp_path。
+        # ⚠️ 內容未遮罩（期貨帳號、身分證字號）——`logs/` 在 .gitignore 內，
         #    且由 housekeeping.purge_old_logs 於 30 天後清除。
         from housekeeping import LOGS_PATH
-        self._replies_dir = LOGS_PATH
+        self._logs_dir = LOGS_PATH
 
     # --- 內部：COM 生命週期 ---
 
@@ -359,7 +358,7 @@ class CapitalBroker:
 
         失敗只記 error、不擋登入：log 寫錯地方是個資保存期限的問題，不會讓交易出錯。
         """
-        log_dir = os.path.join(self._replies_dir, "capital")
+        log_dir = os.path.join(self._logs_dir, "capital")
         try:
             os.makedirs(log_dir, exist_ok=True)
             code = self._center.SKCenterLib_SetLogPath(log_dir)
@@ -722,7 +721,7 @@ class CapitalBroker:
             rows = self._reply_events.rows[since:]
             if not rows:
                 return
-            directory = self._replies_dir
+            directory = self._logs_dir
             os.makedirs(directory, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             path = os.path.join(directory, f"replies-{stamp}-{seq}.txt")

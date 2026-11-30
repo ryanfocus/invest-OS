@@ -452,7 +452,7 @@ def _saving_broker(tmp_path, *, rows=(), message="SEQ0000000001"):
     """
     broker = _broker(message=message)
     broker._reply_events = _RecordingReplies()
-    broker._replies_dir = str(tmp_path)
+    broker._logs_dir = str(tmp_path)
 
     def pump(predicate, timeout):
         broker._reply_events.rows.extend(rows)
@@ -527,7 +527,7 @@ def test_a_failed_save_does_not_mask_the_real_exception(tmp_path):
     真正該處理的問題被蓋掉，而且蓋得無聲無息。
     """
     broker = _saving_broker(tmp_path, rows=[_reply_row(seq="OTHERSEQ")])
-    broker._replies_dir = str(tmp_path / "blocked" / "deeper")
+    broker._logs_dir = str(tmp_path / "blocked" / "deeper")
     (tmp_path / "blocked").write_text("我是檔案不是目錄", encoding="utf-8")
     with pytest.raises(FillUnknown):        # 不是 OSError／NotADirectoryError
         broker.place_order(REQUEST)
@@ -537,6 +537,6 @@ def test_a_failed_save_does_not_turn_a_good_order_into_a_failure(tmp_path):
     """委託成交了就是成交了。存檔失敗只是少一份參考資料，
     不該讓一筆成功的下單變成錯誤——那會讓 13:40 去平一個記錄不存在的部位。"""
     broker = _saving_broker(tmp_path, rows=[_reply_row()])
-    broker._replies_dir = str(tmp_path / "blocked" / "deeper")
+    broker._logs_dir = str(tmp_path / "blocked" / "deeper")
     (tmp_path / "blocked").write_text("我是檔案不是目錄", encoding="utf-8")
     broker.place_order(REQUEST)     # 不該拋

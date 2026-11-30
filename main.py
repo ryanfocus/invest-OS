@@ -39,7 +39,7 @@ from broker import (
     to_yyyymmdd,
 )
 from calendar_tw import is_trading_day
-from housekeeping import LEGACY_CAPITAL_LOG_PATH, LOGS_PATH, purge_old_logs
+from housekeeping import purge_logs
 from observations import (
     OBSERVATIONS_PATH,
     Observation,
@@ -339,13 +339,9 @@ def _place_entry_order(
         # 記錄寫好了，現在才問（ticket 09）。推播與查詢走不同元件、不同連線、
         # 不同通訊方式，失效原因幾乎不重疊——推播沒來最可能的解釋是
         # 「推播管線壞了」，而那正是查詢救得起來的情況。
-        lots = broker.query_filled_lots(
-            order_seq=exc.order_seq,
-            trading_day=to_yyyymmdd(today),
-            requested_lots=request.lots,
-        )
+        lots = _look_up_fill(broker, exc, requested_lots=request.lots,
+                             trading_day=to_yyyymmdd(today))
         if lots is not None:
-            logger.info("成交查詢補上了答案：%d 口", lots)
             if lots == 0:
                 # **確定沒成交**——與「查不到」是完全不同的答案。
                 # 清掉剛才那筆記錄：下午沒有東西要平，留著它會去平一個
@@ -429,30 +425,37 @@ def _resolve_uncertain(broker, record) -> int | None:
         return None
 
 
-def _look_up_exit_fill(broker, exc: FillUnknown, *, requested_lots: int,
-                       today: date) -> int | None:
-    """出場單收不到回報時，當場用**它自己的序號**問一次成交了幾口（2026-11-30）。
+def _look_up_fill(broker, exc: FillUnknown, *, requested_lots: int,
+                  trading_day: int) -> int | None:
+    """收不到成交回報時，用那筆委託**自己的序號**問券商主機成交了幾口（ticket 09）。
 
-    回 `None` 代表還是不知道 → 照舊告警，要人到 APP 算「委託減成交」。
-
-    為什麼可以在這裡查、重跑時卻不行：這一班手上有出場單的序號和這筆委託的口數；
-    寫進部位檔的「出場不確定」記錄沒有持有口數（`lots` 是 None），重跑時算不出還剩幾口。
+    進場那筆（`_place_entry_order`）與出場那筆（`run_exit`，2026-11-30 起）共用。
+    回 `None` 代表還是不知道——呼叫端照舊當成「不確定」，**絕不可以當成 0**。
 
     ⚠️ 查到的數字比推播已經看到的成交還少，就是兩邊打架——當成不知道，不挑一個信。
+       （2026-11-30 起；在那之前進場那筆會照單全收：推播看到 1 口、查詢說 0 口，
+       就清掉狀態檔，那 1 口沒人管地進夜盤。）
+
+    **不拋例外**：真的 broker 保證不拋，但這裡是失敗路徑上的補救，自己再炸一次的話
+    「不確定」的一天會變成整班以 traceback 結束、一則告警都發不出去。
     """
     if not exc.order_seq:
         return None             # 送出去但沒拿到序號：沒得查
-    filled = broker.query_filled_lots(
-        order_seq=exc.order_seq, trading_day=to_yyyymmdd(today),
-        requested_lots=requested_lots,
-    )
+    try:
+        filled = broker.query_filled_lots(
+            order_seq=exc.order_seq, trading_day=trading_day, requested_lots=requested_lots,
+        )
+    except Exception as err:  # noqa: BLE001
+        logger.error("成交查詢失敗（%s）：%s", type(err).__name__, err)
+        return None
     if filled is None:
         return None
     if filled < exc.known_filled:
-        logger.error("成交查詢說出場單成交 %d 口，但推播已看到 %d 口——兩邊不一致，當成不知道",
-                     filled, exc.known_filled)
+        logger.error("成交查詢說委託 %s 成交 %d 口，但推播已看到 %d 口——兩邊不一致，當成不知道",
+                     exc.order_seq, filled, exc.known_filled)
         return None
-    logger.info("成交查詢補上了出場的答案：成交 %d 口（委託 %d 口）", filled, requested_lots)
+    logger.info("成交查詢補上了答案：委託 %s 成交 %d 口（委託 %d 口）",
+                exc.order_seq, filled, requested_lots)
     return filled
 
 
@@ -556,16 +559,12 @@ def run_entry(
         #
         # 放在這裡而不是另開一個排程，是為了少一個「換電腦時會忘記重建」的東西
         # （2026-08-21 與使用者確認）。位置與對帳一樣在所有事情之後，
-        # 而且 `purge_old_logs` 保證不拋例外——清理不值得讓一天原本成功的
+        # 而且 `purge_logs` 保證不拋例外——清理不值得讓一天原本成功的
         # 執行以 traceback 收場。
-        # ⚠️ 路徑在**這裡**才解析，不放在參數預設值。預設值是 `def` 執行的
-        #    那一刻就綁死的，之後任何人都改不動它——包含測試。那正是
+        # ⚠️ 路徑由 `housekeeping` 在**呼叫時**才解析，不放在參數預設值、也不在這裡另存一份。
+        #    預設值是 `def` 執行的那一刻就綁死的，之後任何人都改不動它——包含測試。那正是
         #    2026-08-23 發現「跑 pytest 會對正式的 logs/ 執行刪除」的原因。
-        purge_old_logs(logs_path if logs_path is not None else LOGS_PATH)
-        if logs_path is None:
-            # 群益元件 2026-11-30 以前寫 log 的舊資料夾（Python 安裝目錄下，含身分證字號）。
-            # 導到 logs/capital/ 之後那裡不會再有新檔，舊的在 30 天內清光。
-            purge_old_logs(LEGACY_CAPITAL_LOG_PATH)
+        purge_logs(logs_path)
 
     return outcome
 
@@ -1177,7 +1176,8 @@ def run_exit(
             write_position(uncertain, path=state_path)
             # 記錄寫好了，現在才問（與進場同一個順序，見 `_place_entry_order`）：
             # 查詢中途出事的話，留下的是「出場不確定」，重跑不會再送單。
-            filled = _look_up_exit_fill(broker, exc, requested_lots=request.lots, today=today)
+            filled = _look_up_fill(broker, exc, requested_lots=request.lots,
+                                   trading_day=to_yyyymmdd(today))
             if filled is not None:
                 # 查到了 → 照「送單有回報」的路走：全平就了結，只平一部分就交給人。
                 # **不會再送單**——迴圈到這裡就結束。

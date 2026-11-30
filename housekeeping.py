@@ -43,10 +43,20 @@ logger = logging.getLogger(__name__)
 _ROOT = paths.app_root()
 LOGS_PATH = os.path.join(_ROOT, "logs")
 
-# 2026-11-30 以前群益元件寫 log 的地方：執行檔所在目錄的 `CapitalLog`。用 venv 跑時，真正的
-# 執行檔是 Python 本體（`sys._base_executable`），所以是 Python 的安裝目錄；打包版是 osmain.exe 旁邊。
-LEGACY_CAPITAL_LOG_PATH = os.path.join(
-    os.path.dirname(getattr(sys, "_base_executable", None) or sys.executable), "CapitalLog")
+def _legacy_capital_log_path() -> str:
+    """2026-11-30 以前群益元件寫 log 的地方：執行檔所在目錄的 `CapitalLog`。
+
+    打包版的執行檔就是 osmain.exe（`sys.executable`）；用 venv 跑時，真正的執行檔是
+    Python 本體（`sys._base_executable`），所以是 Python 的安裝目錄。
+    """
+    if getattr(sys, "frozen", False):
+        executable = sys.executable
+    else:
+        executable = getattr(sys, "_base_executable", None) or sys.executable
+    return os.path.join(os.path.dirname(executable), "CapitalLog")
+
+
+LEGACY_CAPITAL_LOG_PATH = _legacy_capital_log_path()
 
 # 保留天數。2026-08-21 與使用者確認。
 #
@@ -56,6 +66,22 @@ LEGACY_CAPITAL_LOG_PATH = os.path.join(
 LOG_RETENTION_DAYS = 30
 
 _SECONDS_PER_DAY = 86400
+
+
+def purge_logs(logs_path: str | None = None) -> int:
+    """每天早上那班最後面的清理，回傳一共刪了幾個。**永遠不拋例外。**
+
+    `logs_path` 沒給 = 正式執行：清 `LOGS_PATH`，再加上群益元件 2026-11-30 以前寫 log 的
+    舊資料夾（`LEGACY_CAPITAL_LOG_PATH`，Python 安裝目錄下，含身分證字號）。導到
+    `logs/capital/` 之後那裡不會再有新檔，舊的在 30 天內清光。
+    給了 = 測試或指定目錄：只清那一個。
+
+    ⚠️ 兩個路徑都在**呼叫時**才讀這個模組的全域變數，不綁在參數預設值上——
+       測試（conftest）只要改這裡一處，就不會碰到這台機器上真的檔案。
+    """
+    if logs_path is not None:
+        return purge_old_logs(logs_path)
+    return purge_old_logs(LOGS_PATH) + purge_old_logs(LEGACY_CAPITAL_LOG_PATH)
 
 
 def purge_old_logs(
@@ -73,6 +99,14 @@ def purge_old_logs(
     而 `state/observations.jsonl` 是累積型的稽核歷史——刪掉就重建不回來。
     往下層找是為了群益元件在 `logs/capital/` 底下自己建的資料夾（2026-11-30）。
     """
+    try:
+        return _purge(directory, retention_days, now)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("清理日誌 %s 時出錯（%s）：%s", directory, type(exc).__name__, exc)
+        return 0
+
+
+def _purge(directory: str, retention_days: int, now: float | None) -> int:
     cutoff = (now if now is not None else time.time()) - retention_days * _SECONDS_PER_DAY
     if not os.path.isdir(directory):
         # 第一次執行時 logs/ 可能還不存在；舊的元件 log 資料夾在新機器上本來就沒有。

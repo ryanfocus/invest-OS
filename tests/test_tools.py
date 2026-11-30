@@ -20,11 +20,13 @@ def _load(name: str):
     return module
 
 
-def test_the_order_path_tool_builds_the_broker_and_gets_as_far_as_logging_in(monkeypatch):
+def test_the_order_path_tool_builds_the_broker_and_gets_as_far_as_logging_in(monkeypatch, tmp_path):
     import broker.capital as capital
     import settings
 
     tool = _load("verify_order_path")
+    # 工具的原始存檔預設寫進真的 `logs/`；假的 broker 哪天走得更遠，也不可以寫到那裡。
+    monkeypatch.setattr(tool, "CAPTURE_DIR", str(tmp_path))
     monkeypatch.setattr(settings, "read_env",
                         lambda key: {"CAPITAL_USER_ID": "U1234", "CAPITAL_PASSWORD": "pw"}.get(key, ""))
     built = {}

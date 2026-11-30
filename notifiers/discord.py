@@ -507,7 +507,8 @@ def build_exit_unknown_payload(record, reason: str, trading_date: date, *,
 
 
 def build_reconciliation_payload(trading_day: int, mismatches) -> dict:
-    """隔日對帳發現前一交易日的開盤價與期交所對不上。
+    """對帳發現 `trading_day` 那天的開盤價與期交所對不上（通常是前一交易日，
+    也可能是之前因期交所出錯而補對的日子——每一天各發一則）。
 
     **這一則是給人追查用的，所以兩邊的數字都要寫出來。**
     只說「不一致」的話，收到的人還是得自己去期交所查一次才知道差多少、
