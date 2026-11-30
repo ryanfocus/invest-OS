@@ -166,3 +166,45 @@ def test_the_whole_thing_never_raises(tmp_path):
         assert purge_old_logs(str(tmp_path)) == 0
     finally:
         housekeeping.os.scandir = real
+
+
+# --- 群益元件的 log（2026-11-30）---
+#
+# 元件的 log 含身分證字號。原本它寫在「執行檔所在目錄」的 `CapitalLog`——用 venv 跑時那是
+# Python 的安裝目錄，清理只掃 `logs/` 一層，從 2026-08-06 起一個都沒清過（11-30 有 376 個檔）。
+# 現在 `CapitalBroker` 把它導到 `logs/capital/`（元件可能再建一層），清理往下層找；
+# 舊的那個資料夾在正式執行時也一起清，直到裡面的舊檔清光。
+
+
+def test_files_in_subfolders_are_purged_too(tmp_path):
+    nested = tmp_path / "capital" / "CapitalLog"
+    nested.mkdir(parents=True)
+    old = _aged(nested, "20261001_Center.log", days_old=LOG_RETENTION_DAYS + 1)
+    fresh = _aged(nested, "Center.log", days_old=0)
+    assert purge_old_logs(str(tmp_path)) == 1
+    assert not os.path.exists(old)
+    assert os.path.exists(fresh)
+    assert nested.is_dir(), "資料夾是元件建的，留著"
+
+
+def test_a_production_entry_run_also_clears_the_old_component_log_folder(monkeypatch, tmp_path):
+    """正式執行（沒傳 `logs_path`）時，Python 安裝目錄下舊的 `CapitalLog` 也要清。
+    conftest 已經把那個路徑導到暫存目錄——測試不會刪到真的檔。"""
+    import main as main_module
+    from conftest import CONTRACTS, ON_TIME, RecordingNotifier, make_config, observations_path, state_path
+    from broker import OpenPrices
+    from broker.fake import FakeBroker
+    from datetime import date
+
+    legacy = main_module.LEGACY_CAPITAL_LOG_PATH
+    old = _aged(legacy, "20260806_Center.log", days_old=LOG_RETENTION_DAYS + 90)
+    fresh = _aged(legacy, "Center.log", days_old=0)
+    main_module.run_entry(
+        make_config(), today=date(2026, 8, 10),
+        broker=FakeBroker(script=[OpenPrices(tx=42331, mtx=42298, tmf=42265)], contracts=CONTRACTS),
+        notify=RecordingNotifier(), sleep=lambda _s: None, now=ON_TIME,
+        state_path=state_path(), observations_path=observations_path(),
+        fetch_official=lambda day: None,
+    )
+    assert not os.path.exists(old)
+    assert os.path.exists(fresh)

@@ -325,6 +325,8 @@ class CapitalBroker:
 
         self._sk = sk
         self._center = comtypes.client.CreateObject(sk.SKCenterLib, interface=sk.ISKCenterLib)
+        # 最先做（說明書 4-1-1）：元件的 log 含身分證字號，導到會被清理的 logs/capital/。
+        self._redirect_component_logs()
         reply = comtypes.client.CreateObject(sk.SKReplyLib, interface=sk.ISKReplyLib)
         self._quote = comtypes.client.CreateObject(sk.SKQuoteLib, interface=sk.ISKQuoteLib)
         self._order = comtypes.client.CreateObject(sk.SKOrderLib, interface=sk.ISKOrderLib)
@@ -347,6 +349,27 @@ class CapitalBroker:
             comtypes.client.GetEvents(self._quote, self._quote_events),
         ]
         self._reply = reply
+
+    def _redirect_component_logs(self) -> None:
+        """把群益元件自己寫的 log 導到 `logs/capital/`（2026-11-30，照 invest-PTS 的做法）。
+
+        不設定的話它寫進「執行檔所在目錄」的 `CapitalLog\\`——用 venv 跑時是 Python 的安裝目錄，
+        不在 `logs/` 底下，從 2026-08-06 起沒人清過。導進 `logs/` 之後就跟著 30 天清理走
+        （元件可能在底下再建一層，`housekeeping.purge_old_logs` 會往下找）。
+
+        失敗只記 error、不擋登入：log 寫錯地方是個資保存期限的問題，不會讓交易出錯。
+        """
+        log_dir = os.path.join(self._replies_dir, "capital")
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            code = self._center.SKCenterLib_SetLogPath(log_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("群益元件的 log 導不到 %s（%s：%s），它會寫回執行檔所在目錄",
+                         log_dir, type(exc).__name__, exc)
+            return
+        if code != 0:
+            logger.error("群益元件的 log 路徑設定失敗（%s），它會寫回執行檔所在目錄",
+                         self._message(code))
 
     def _pump_until(self, predicate, seconds: float) -> bool:
         """COM 事件需要訊息幫浦才會觸發。官方範例靠 tkinter 的 mainloop，我們自己打。"""

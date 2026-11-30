@@ -162,3 +162,52 @@ def test_methods_that_need_a_login_refuse_after_a_rejected_one():
 
     with pytest.raises(QuoteNotReady, match="尚未登入"):
         broker.subscribe_quotes()
+
+
+# --- 群益元件的 log 導到 logs/capital/（2026-11-30）---
+#
+# 元件的 log 含身分證字號。不設定的話它寫進「執行檔所在目錄」——用 venv 跑時是 Python 的
+# 安裝目錄，那裡沒人清（2026-08-06 起累積了 376 個檔）。說明書 4-1-1：`SKCenterLib_SetLogPath`
+# 要最先呼叫。
+
+
+class _LogPathCenter:
+    def __init__(self, code=0):
+        self.paths: list = []
+        self._code = code
+
+    def SKCenterLib_SetLogPath(self, path):
+        self.paths.append(path)
+        return self._code
+
+    def SKCenterLib_GetReturnCodeMessage(self, code):
+        return ""
+
+
+def test_component_logs_go_under_logs_capital():
+    import housekeeping
+
+    center = _LogPathCenter()
+    broker = _login_broker(center)
+    broker._redirect_component_logs()
+
+    expected = os.path.join(housekeeping.LOGS_PATH, "capital")
+    assert center.paths == [expected]
+    assert os.path.isdir(expected), "資料夾要先建好，元件不一定會自己建"
+
+
+def test_a_failed_redirect_does_not_stop_the_login():
+    """log 寫錯地方是個資保存期限的問題，不會讓交易出錯——為它賠掉整天不成比例。"""
+    broker = _login_broker(_LogPathCenter(code=999))
+    broker._redirect_component_logs()
+
+
+def test_the_redirect_is_the_first_thing_done_with_the_component():
+    """說明書 4-1-1 要求最先呼叫：建好登入元件之後、建其他元件與登入之前。"""
+    import inspect
+
+    from broker.capital import CapitalBroker
+
+    source = inspect.getsource(CapitalBroker._ensure_com)
+    redirect = source.index("self._redirect_component_logs()")
+    assert source.index("sk.SKCenterLib") < redirect < source.index("sk.SKReplyLib")

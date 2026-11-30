@@ -69,6 +69,11 @@ def logs_never_touch_the_real_directory(tmp_path_factory, monkeypatch):
     logs = tmp_path_factory.mktemp("logs")
     monkeypatch.setattr(housekeeping, "LOGS_PATH", str(logs))
     monkeypatch.setattr(main_module, "LOGS_PATH", str(logs))
+    # Python 安裝目錄下舊的群益元件 log 資料夾（2026-11-30 起正式執行時也清）——
+    # 同樣兩份都要導開。漏了的話，跑測試就會刪掉這台機器上真的元件 log。
+    legacy = tmp_path_factory.mktemp("CapitalLog")
+    monkeypatch.setattr(housekeeping, "LEGACY_CAPITAL_LOG_PATH", str(legacy), raising=False)
+    monkeypatch.setattr(main_module, "LEGACY_CAPITAL_LOG_PATH", str(legacy), raising=False)
     return logs
 
 

@@ -39,7 +39,7 @@ from broker import (
     to_yyyymmdd,
 )
 from calendar_tw import is_trading_day
-from housekeeping import LOGS_PATH, purge_old_logs
+from housekeeping import LEGACY_CAPITAL_LOG_PATH, LOGS_PATH, purge_old_logs
 from observations import (
     OBSERVATIONS_PATH,
     Observation,
@@ -562,6 +562,10 @@ def run_entry(
         #    那一刻就綁死的，之後任何人都改不動它——包含測試。那正是
         #    2026-08-23 發現「跑 pytest 會對正式的 logs/ 執行刪除」的原因。
         purge_old_logs(logs_path if logs_path is not None else LOGS_PATH)
+        if logs_path is None:
+            # 群益元件 2026-11-30 以前寫 log 的舊資料夾（Python 安裝目錄下，含身分證字號）。
+            # 導到 logs/capital/ 之後那裡不會再有新檔，舊的在 30 天內清光。
+            purge_old_logs(LEGACY_CAPITAL_LOG_PATH)
 
     return outcome
 
