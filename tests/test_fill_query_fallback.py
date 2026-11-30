@@ -311,7 +311,8 @@ def test_a_full_exit_failure_cycle_does_not_double_up():
     """
     write_position(_uncertain_record(lots=2, status=CONFIRMED, uncertain_stage=""),
                    path=state_path())
-    first = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT_SEQ_999"))
+    first = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT_SEQ_999"),
+                       query_result=None)          # 當場查也查不到
     run_exit(make_config(auto_order_enabled=True), today=D, broker=first,
              notify=RecordingNotifier(), sleep=lambda _s: None, state_path=state_path())
     assert len(first.orders) == 1, "第一輪應該有送單"
@@ -321,6 +322,70 @@ def test_a_full_exit_failure_cycle_does_not_double_up():
              notify=RecordingNotifier(), sleep=lambda _s: None, state_path=state_path())
     assert second.orders == [], "重跑不可以再送一次——帳上可能早就平掉了"
     assert read_position(path=state_path()).exited is False,         "沒有證據就不可以標成已了結"
+
+
+# ─────────────────────────────────────────────────────────
+# 出場單收不到回報 → **當場**用出場單的序號查一次（2026-11-30）
+# ─────────────────────────────────────────────────────────
+#
+# 原本出場收不到回報就直接告警，要人到 APP 算「委託減成交」。進場早就會先查
+# （ticket 09），出場沒有，是因為部位檔只有一個序號欄位——但這一班手上就有出場單的序號
+# 和持有口數，不必寫進檔案再讀回來。查到之後照「送單有回報」的路走：
+# 全平 → 安靜了結；只平一部分（含 0 口）→ 寫明剩幾口的告警。**絕不再送單。**
+# 重跑那條（記錄已是「出場不確定」）照舊不查：持有口數已經不在記錄裡。
+
+
+def _confirmed_record(lots=2):
+    return _uncertain_record(lots=lots, status=CONFIRMED, uncertain_stage="")
+
+
+def _unconfirmed_exit(query_result, *, known_filled=0, lots=2):
+    return _exit(query_result=query_result, record=_confirmed_record(lots),
+                 order_error=FillUnknown("逾時", order_seq="EXIT_SEQ_1",
+                                         known_filled=known_filled))
+
+
+def test_an_unconfirmed_exit_is_looked_up_with_the_exit_orders_own_number():
+    """序號要是**出場單**的、日期是今天、口數是這筆出場委託的口數。"""
+    _, _, broker = _unconfirmed_exit(query_result=2)
+    assert broker.query_calls == [
+        {"order_seq": "EXIT_SEQ_1", "trading_day": 20260818, "requested_lots": 2}]
+
+
+def test_an_unconfirmed_exit_that_turns_out_fully_filled_closes_quietly():
+    """查到全部平掉 → 跟有回報的出場一樣：記成已了結、不發任何訊息、不再送單。"""
+    outcome, notifier, broker = _unconfirmed_exit(query_result=2)
+    assert len(broker.orders) == 1
+    assert notifier.sent == []
+    assert outcome.exit_code == 0 and outcome.exited is True
+    record = read_position(path=state_path())
+    assert record.exited is True and record.status == CONFIRMED
+
+
+@pytest.mark.parametrize("filled, left", [(1, 1), (0, 2)])
+def test_an_unconfirmed_exit_that_turns_out_partly_filled_names_what_is_left(filled, left):
+    """只平一部分（或一口都沒平）→ 告警寫明還剩幾口，**不自動補送**——
+    「可能已成交的單絕不自動再送」，查到了也一樣，由人送那幾口。"""
+    outcome, notifier, broker = _unconfirmed_exit(query_result=filled)
+    assert len(broker.orders) == 1, "查到答案也不自動補送"
+    assert f"{left} 口" in notifier.text
+    assert outcome.exit_code == 1
+    record = read_position(path=state_path())
+    assert record.status == CONFIRMED and record.lots == left and record.exited is False
+
+
+def test_a_lookup_that_contradicts_the_fills_already_seen_is_not_trusted():
+    """推播已經看到 2 口成交，查詢卻說 1 口——兩邊打架就當成還是不知道。"""
+    _, notifier, broker = _unconfirmed_exit(query_result=1, known_filled=2)
+    assert len(broker.orders) == 1
+    assert "委託口數減掉成交口數" in notifier.text
+    assert read_position(path=state_path()).uncertain_exit is True
+
+
+def test_an_unconfirmed_exit_that_the_lookup_cannot_answer_alerts_as_before():
+    _, notifier, _ = _unconfirmed_exit(query_result=None)
+    assert "委託口數減掉成交口數" in notifier.text
+    assert read_position(path=state_path()).uncertain_exit is True
 
 
 # ─────────────────────────────────────────────────────────

@@ -191,7 +191,8 @@ def test_switching_off_after_entry_names_the_lots_still_held():
 
 
 def test_an_unknown_exit_says_how_many_lots_may_be_left_and_which_order_to_look_up():
-    broker = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001", known_filled=1))
+    broker = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001", known_filled=1),
+                        query_result=None)
     _, notifier = _exit(broker, _record(lots=2))
     text = notifier.text
     assert "EXIT0001" in text and "0～1 口" in text and "賣出" in text, text
@@ -221,7 +222,7 @@ def test_a_broken_state_file_points_to_the_log_lines_that_hold_the_lots():
 
 
 @pytest.mark.parametrize("broker, record", [
-    (FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001")), _record()),
+    (FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001"), query_result=None), _record()),
     (FakeBroker(fills=[1]), _record()),
     (FakeBroker(login_error=RuntimeError("斷線")), _record()),
 ], ids=["收不到回報", "只成交一部分", "出場失敗"])
@@ -328,7 +329,7 @@ HAND_OVERS = [
     ("委託送不出去", FakeBroker(order_error=OrderFailed("拒絕")), _record(), True),
     ("只成交一部分", FakeBroker(fills=[1]), _record(), True),
     ("不確定持有幾口", FakeBroker(query_result=None), _uncertain_entry(), True),
-    ("出場收不到回報", FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001")),
+    ("出場收不到回報", FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001"), query_result=None),
      _record(), True),
     ("開關盤中被關掉", FakeBroker(), _record(), False),
 ]

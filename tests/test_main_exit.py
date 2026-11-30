@@ -519,7 +519,7 @@ def test_the_unknown_exit_message_reports_the_lots_actually_sent():
     from broker import FillUnknown
     _, notifier, broker = _run(
         _record(lots=2, requested_lots=3),
-        broker=FakeBroker(order_error=FillUnknown("逾時", order_seq="S")),
+        broker=FakeBroker(order_error=FillUnknown("逾時", order_seq="S"), query_result=None),
     )
     text = notifier.sent[0]["content"]
     # 與 test_discord.py 那條的分工：那一條問「訊息本身印對了嗎」，
@@ -584,7 +584,7 @@ def _exit_scenarios():
         ("出場失敗",        dict(record=_record(),
                                 broker=FakeBroker(order_error=OrderFailed("代碼 1038")))),
         ("出場收不到回報",  dict(record=_record(),
-                                broker=FakeBroker(order_error=FillUnknown("逾時", order_seq="S")))),
+                                broker=FakeBroker(order_error=FillUnknown("逾時", order_seq="S"), query_result=None))),
         ("部分成交",        dict(record=_record(lots=2), fills=[1])),
         ("出場成功",        dict(record=_record())),
         # 以下三個是 2026-08-23 用執行軌跡量出來補的——在那之前這張表

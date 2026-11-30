@@ -429,6 +429,33 @@ def _resolve_uncertain(broker, record) -> int | None:
         return None
 
 
+def _look_up_exit_fill(broker, exc: FillUnknown, *, requested_lots: int,
+                       today: date) -> int | None:
+    """出場單收不到回報時，當場用**它自己的序號**問一次成交了幾口（2026-11-30）。
+
+    回 `None` 代表還是不知道 → 照舊告警，要人到 APP 算「委託減成交」。
+
+    為什麼可以在這裡查、重跑時卻不行：這一班手上有出場單的序號和這筆委託的口數；
+    寫進部位檔的「出場不確定」記錄沒有持有口數（`lots` 是 None），重跑時算不出還剩幾口。
+
+    ⚠️ 查到的數字比推播已經看到的成交還少，就是兩邊打架——當成不知道，不挑一個信。
+    """
+    if not exc.order_seq:
+        return None             # 送出去但沒拿到序號：沒得查
+    filled = broker.query_filled_lots(
+        order_seq=exc.order_seq, trading_day=to_yyyymmdd(today),
+        requested_lots=requested_lots,
+    )
+    if filled is None:
+        return None
+    if filled < exc.known_filled:
+        logger.error("成交查詢說出場單成交 %d 口，但推播已看到 %d 口——兩邊不一致，當成不知道",
+                     filled, exc.known_filled)
+        return None
+    logger.info("成交查詢補上了出場的答案：成交 %d 口（委託 %d 口）", filled, requested_lots)
+    return filled
+
+
 def _record_observation(result, opens, contracts, today: date, path: str, send) -> None:
     """留下今天這一筆觀測。**寫失敗絕不往外拋。**
 
@@ -1143,6 +1170,14 @@ def run_exit(
                         # 部位就這樣過夜（2026-11-15 拿掉）。
                         order_seq=exc.order_seq)
             write_position(uncertain, path=state_path)
+            # 記錄寫好了，現在才問（與進場同一個順序，見 `_place_entry_order`）：
+            # 查詢中途出事的話，留下的是「出場不確定」，重跑不會再送單。
+            filled = _look_up_exit_fill(broker, exc, requested_lots=request.lots, today=today)
+            if filled is not None:
+                # 查到了 → 照「送單有回報」的路走：全平就了結，只平一部分就交給人。
+                # **不會再送單**——迴圈到這裡就結束。
+                result = OrderResult(filled_lots=filled, order_seq=exc.order_seq)
+                break
             return _hand_over(build_exit_unknown_payload(record, str(exc), today,
                                                          exit_seq=exc.order_seq,
                                                          known_filled=exc.known_filled),
