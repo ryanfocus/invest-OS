@@ -319,6 +319,44 @@ def test_the_last_connection_error_is_kept_for_the_message():
     assert "3001" in events.connect_error
 
 
+# 🔴 2026-11-30：這個版本的回報走 Solace，實際觸發的是 `OnSolaceReplyConnection`／
+# `OnSolaceReplyDisconnect`（說明書 4-3-h、4-3-i），不是 `OnConnect`／`OnDisconnect`。
+# 只掛舊的那兩個的結果：每天都印「回報連線狀態未知」，盤中斷線也偵測不到。
+
+
+def test_the_solace_connect_event_is_the_one_that_marks_it_connected():
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    events.OnSolaceReplyConnection("U123", 0)
+    assert events.connected is True
+
+
+def test_a_failed_solace_connect_marks_it_disconnected_with_the_code():
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    events.OnSolaceReplyConnection("U123", 3001)
+    assert events.connected is False
+    assert "3001" in events.connect_error
+
+
+def test_a_solace_disconnect_during_the_day_is_seen():
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    events.OnSolaceReplyConnection("U123", 0)
+    events.OnSolaceReplyDisconnect("U123", 3002)
+    assert events.connected is False
+    assert "3002" in events.connect_error
+
+
+def test_the_end_of_the_replay_is_recorded():
+    """連上時伺服器會先補送過去的回報，`OnComplete` 代表補完了（2026-11-07 實測）。"""
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    assert events.replay_complete is False
+    events.OnComplete("U123")
+    assert events.replay_complete is True
+
+
 # ─────────────────────────────────────────────────────────
 # M003（查無資料）與 M999（查詢錯誤）必須分得開
 # ─────────────────────────────────────────────────────────

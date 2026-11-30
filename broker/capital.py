@@ -137,8 +137,12 @@ class _ReplyEvents:
     """公告與委託回報的接收端。官方要求登入前註冊，且 OnReplyMessage 必須回傳 -1。
 
     **也負責記錄回報連線的真實狀態。** `SKReplyLib_ConnectByID` 回 0
-    只代表「請求已受理」——官方文件把 `OnConnect` / `OnComplete` 列為它的
-    通知事件，連線結果是**非同步**回來的。
+    只代表「請求已受理」——連線結果是**非同步**回來的。
+
+    ⚠️ **這個版本的回報走 Solace**，連線事件是 `OnSolaceReplyConnection` /
+    `OnSolaceReplyDisconnect`（說明書 4-3-h、4-3-i），不是 `OnConnect` / `OnDisconnect`。
+    2026-11-30 以前只掛了後兩個：每天都印「回報連線狀態未知」，盤中斷線也偵測不到。
+    舊的兩個留著（同一個介面裡還有，元件換版時哪個會觸發說不準），行為相同。
 
     連線若靜默失敗，程式會照常送單、然後永遠等不到 `OnNewData`
     → 每一天都變成「不確定」→ 每天都要人介入。那正是 ticket 09 要消滅的處境。
@@ -150,6 +154,8 @@ class _ReplyEvents:
         # 樂觀的預設值等於沒有這個檢查。
         self.connected: bool | None = None
         self.connect_error = ""
+        # 連上時伺服器會先補送過去的回報，補完送 `OnComplete`（2026-11-07 實測）。
+        self.replay_complete = False
 
     def OnReplyMessage(self, bstrUserID, bstrMessages):
         return -1
@@ -157,7 +163,7 @@ class _ReplyEvents:
     def OnNewData(self, bstrUserID, bstrData):
         self.rows.append(bstrData)
 
-    def OnConnect(self, bstrUserID, nErrorCode):
+    def OnSolaceReplyConnection(self, bstrUserID, nErrorCode):
         self.connected = nErrorCode == 0
         if not self.connected:
             self.connect_error = f"回報連線失敗，代碼 {nErrorCode}"
@@ -165,14 +171,18 @@ class _ReplyEvents:
         else:
             logger.info("回報連線已建立")
 
-    def OnDisconnect(self, bstrUserID, nErrorCode):
+    def OnSolaceReplyDisconnect(self, bstrUserID, nErrorCode):
         # 中途斷線與「從未連上」的後果一樣：收不到推播。
         self.connected = False
         self.connect_error = f"回報連線中斷，代碼 {nErrorCode}"
         logger.error("%s", self.connect_error)
 
+    OnConnect = OnSolaceReplyConnection
+    OnDisconnect = OnSolaceReplyDisconnect
+
     def OnComplete(self, bstrUserID):
-        pass
+        self.replay_complete = True
+        logger.info("回報回補完成")
 
 
 class _CenterEvents:
@@ -567,8 +577,8 @@ class CapitalBroker:
                 raise OrderFailed(f"回報連線失敗，{self._message(code)}")
             self._reply_requested = True
 
-            # ⚠️ **回 0 只代表「請求已受理」。** 連線結果由 OnConnect 非同步送回，
-            #    所以要跑一下訊息幫浦讓事件有機會進來。
+            # ⚠️ **回 0 只代表「請求已受理」。** 連線結果由 OnSolaceReplyConnection
+            #    非同步送回，所以要跑一下訊息幫浦讓事件有機會進來。
             #
             #    連不上**不擋下單**：ticket 09 的查詢是獨立的後備管道，
             #    推播壞掉時它還救得回來。擋下來反而是把「今天可能沒訊號」
@@ -579,7 +589,7 @@ class CapitalBroker:
                 logger.error("%s。推播收不到時將改用成交查詢（ticket 09）",
                              self._reply_events.connect_error)
             elif self._reply_events.connected is None:
-                logger.warning("回報連線狀態未知（OnConnect 尚未回來）")
+                logger.warning("回報連線狀態未知（連線事件 1 秒內沒有回來）")
 
         # 群益要求下單前先查過帳號，即使我們用的是 .env 指定的那一個
         code = self._order.GetUserAccount()
