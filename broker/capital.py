@@ -62,6 +62,9 @@ _SKCENTER_CLSID = "{AC30BAB5-194A-4515-A8D3-6260749F8577}"
 # 報價主機的連線狀態代碼：收到它才代表商品資料下載完成
 _STOCKS_READY = 3003
 
+# 登入回 2003 SK_WARNING_LOGIN_ALREADY「ID已登入，無需重覆登入」：已經是登入狀態，不是被拒
+_LOGIN_ALREADY = 2003
+
 # 商品清單的市場別：0 上市、1 上櫃、2 期貨、3 選擇權
 _MARKET_FUTURES = 2
 
@@ -276,6 +279,7 @@ class CapitalBroker:
         # 查法見 tools/verify_login.py。
         self._account = account
         self._handlers: list = []      # 事件 handler 要留著，被回收就收不到事件了
+        self._logged_in = False
         self._monitoring = False
         self._subscribed = False
         self._order_ready = False
@@ -358,18 +362,30 @@ class CapitalBroker:
     def login(self) -> None:
         """**只做身分驗證**。失敗一律 raise LoginFailed（重試無用，要人處理）。
 
+        **可以叫第二次**：已經登入就直接回來。出場那班在「早上不確定」的日子會叫兩次——
+        先為了查成交（`main._resolve_uncertain`），查到口數後送單前又一次。
+        群益對第二次回 2003 SK_WARNING_LOGIN_ALREADY「ID已登入，無需重覆登入」
+        （說明書 3.登入）；在 2026-11-30 以前它被當成失敗，查到答案的那天反而變成
+        「出場登入失敗」、交給使用者手動平。假 broker 本來就可以重複登入。
+
         ⚠️ 報價主機的連線**刻意不放在這裡**。那是會暫時性失敗的東西
         （主機忙、網路抖動），歸類成 LoginFailed 會讓它跳過重試階梯直接以錯誤結束——
         一次小抖動就會賠掉整天的訊號。它屬於報價那一側的可重試範圍
         （`QuoteNotReady`，由 `main` 的取商品清單與取開盤價兩段重試）。
         """
+        if self._logged_in:
+            return
         self._ensure_com()
 
         # 第三個參數 "Y" 才會啟用報價元件
         code = self._center.SKCenterLib_LoginSetQuote(self._user_id, self._password, "Y")
-        if code != 0:
+        if code not in (0, _LOGIN_ALREADY):
             raise LoginFailed(self._message(code))
-        logger.info("群益登入成功")
+        self._logged_in = True
+        if code == _LOGIN_ALREADY:
+            logger.info("群益已是登入狀態（%s）", self._message(code))
+        else:
+            logger.info("群益登入成功")
 
         # 聲明書狀態是登入後非同步查回來的，沒等它就連報價主機會拿到 2018
         self._center.SKCenterLib_RequestAgreement(self._user_id)

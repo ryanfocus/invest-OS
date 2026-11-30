@@ -57,3 +57,82 @@ def test_capital_broker_exposes_the_expected_entry_point():
     assert capital.__all__ == ["CapitalBroker", "SystemClock"]
     assert hasattr(capital, "CapitalBroker")
     assert hasattr(capital, "SystemClock")
+
+
+# --- 登入可以叫第二次（2026-11-30 架構檢視抓到）---
+#
+# 出場那班在「早上不確定」的日子會登入兩次：先為了查成交（`main._resolve_uncertain`），
+# 查到口數之後送單前又一次。群益對第二次回 2003 SK_WARNING_LOGIN_ALREADY
+# 「ID已登入，無需重覆登入」（說明書 3.登入），原本非 0 一律 LoginFailed——
+# 本來查到答案就能自動平倉的一天，變成「出場登入失敗」、交給使用者手動平。
+# 假 broker 叫幾次都沒事，所以流程測試全綠；這裡直接打真的 adapter。
+
+
+class _StubCenter:
+    """群益的登入元件：依序回 `codes`，用完重複最後一個。"""
+
+    def __init__(self, *codes):
+        self._codes = list(codes)
+        self.login_calls = 0
+
+    def SKCenterLib_LoginSetQuote(self, user_id, password, quote):
+        self.login_calls += 1
+        return self._codes.pop(0) if len(self._codes) > 1 else self._codes[0]
+
+    def SKCenterLib_RequestAgreement(self, user_id):
+        return 0
+
+    def SKCenterLib_GetReturnCodeMessage(self, code):
+        return {2003: "SK_WARNING_LOGIN_ALREADY", 1097: "SK_ERROR_TELNET_LOGINSERVER_FAIL"}.get(code, "")
+
+
+def _login_broker(center):
+    from broker.capital import CapitalBroker
+
+    broker = CapitalBroker("U1234", "pw")
+    broker._center = center                     # 已建好 COM，`_ensure_com` 直接跳過
+    broker._pump_for = lambda seconds: None
+    return broker
+
+
+def test_logging_in_a_second_time_is_not_a_failure():
+    """**查完成交再送單**的那條出場路徑就是這樣叫的。"""
+    center = _StubCenter(0, 2003)
+    broker = _login_broker(center)
+
+    broker.login()
+    broker.login()
+
+
+def test_a_second_login_does_not_go_back_to_the_broker():
+    """已經登入就直接回來：再驗一次只會拿到 2003，還要多等一次聲明書。"""
+    center = _StubCenter(0)
+    broker = _login_broker(center)
+
+    broker.login()
+    broker.login()
+
+    assert center.login_calls == 1
+
+
+def test_already_logged_in_counts_as_logged_in():
+    """2003 的意思是「這個連線已經是登入狀態」，不是登入被拒。"""
+    broker = _login_broker(_StubCenter(2003))
+
+    broker.login()
+
+
+def test_a_rejected_login_still_fails_and_is_tried_again_next_time():
+    """被拒照舊 `LoginFailed`；而且**失敗不能被記成已登入**，下一次要真的再登入。"""
+    import pytest
+
+    from broker import LoginFailed
+
+    center = _StubCenter(1097, 0)
+    broker = _login_broker(center)
+
+    with pytest.raises(LoginFailed, match="1097"):
+        broker.login()
+    broker.login()
+
+    assert center.login_calls == 2

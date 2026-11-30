@@ -107,6 +107,7 @@ class FakeBroker:
         self.orders: list = []
 
     def login(self) -> None:
+        """可以叫第二次，與真的一致（出場查完成交、送單前會再叫一次，見 `CapitalBroker.login`）。"""
         self.login_calls += 1
         self.calls.append("login")
         if self._login_error is not None:
