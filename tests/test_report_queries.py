@@ -319,6 +319,36 @@ def test_the_last_connection_error_is_kept_for_the_message():
     assert "3001" in events.connect_error
 
 
+# 🔴 2026-11-30：這個版本的回報走 Solace，實際觸發的是 `OnSolaceReplyConnection`／
+# `OnSolaceReplyDisconnect`（說明書 4-3-h、4-3-i），不是 `OnConnect`／`OnDisconnect`。
+# 只掛舊的那兩個的結果：每天都印「回報連線狀態未知」，盤中斷線也偵測不到。
+
+
+def test_the_solace_connect_event_is_the_one_that_marks_it_connected():
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    events.OnSolaceReplyConnection("U123", 0)
+    assert events.connected is True
+
+
+def test_a_failed_solace_connect_marks_it_disconnected_with_the_code():
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    events.OnSolaceReplyConnection("U123", 3001)
+    assert events.connected is False
+    assert "3001" in events.connect_error
+
+
+def test_a_solace_disconnect_during_the_day_is_seen():
+    from broker.capital import _ReplyEvents
+    events = _ReplyEvents()
+    events.OnSolaceReplyConnection("U123", 0)
+    events.OnSolaceReplyDisconnect("U123", 3002)
+    assert events.connected is False
+    assert "3002" in events.connect_error
+
+
+
 # ─────────────────────────────────────────────────────────
 # M003（查無資料）與 M999（查詢錯誤）必須分得開
 # ─────────────────────────────────────────────────────────
@@ -629,12 +659,10 @@ def test_entry_and_exit_position_types_are_always_opposite():
         進場 N（開了倉）      → 出場必然 O（平掉它）
         進場 O（平掉別人的）  → 出場必然 N（開一口還回去）
 
-    ⚠️ **兩邊相同代表出了事。** 都是 N 意味著開了兩次——那正是 ticket 06
-       開頭警告的「平倉單被當成新倉，部位不減反增」。
-
-    這條目前只是對著歷史資料的觀察，**程式沒有在執行期檢查它**。
-    要檢查得在出場後再查一次回報（兩次阻塞查詢），而且只有事後才知道。
-    那是一個還沒做的決定，記在 ticket 06。
+    ⚠️ **只在 OS 自己的單之間成立。** 2026-11-15 起 PTS 在同一個帳戶交易同一個合約，
+       它的單夾在中間會改變 OS 兩筆被標成什麼（一切正常也可能兩筆都是 N）。
+       2026-08-25～11-15 程式曾拿它在執行期比對，之後拿掉；11-30 連解析一起拿掉。
+       這條只是對著歷史資料的觀察，記錄券商欄位的實際行為。
     """
     sl_entry, sl_exit = _fill_rows()
     _, cz = _crossing_zero()

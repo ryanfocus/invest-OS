@@ -28,6 +28,34 @@ _SIGNAL_TEXT = {
 # 所以分成兩張表，不共用。
 _SIDE_TEXT = {BUY: "買進", SELL: "賣出"}
 
+# **每一則要人手動平倉的訊息都附這兩句**（2026-11-15）。
+#
+# 帳戶 APP 看到的是淨部位：使用者自己長期持有的微台、OS、PTS 都在同一個合約裡，
+# 看不出哪幾口是 OS 的。所以訊息一律寫明「買進／賣出 幾口」，而且要講清楚只平這些——
+# 照 APP 上的部位全平，會連使用者自己的部位和 PTS 的口數一起平掉。
+# 使用者的原話：「只要明確的寫要平幾口，手動處理就不會報錯」。
+_ONLY_THESE_LOTS = ("只平這個口數，不要照 APP 上的部位全平："
+                    "帳上可能還有你自己的部位或其他程式的口數。")
+_DEADLINE = "請在 13:45 日盤收盤前送出；來不及就在夜盤（15:00 開盤）送出。"
+# 出場那班的告警送到之後，那些口數就記成交給使用者（`handed_over`），所以這句是真的。
+_HANDED_OVER = "這則只發一次，程式不會再處理這幾口（重跑出場也不會送單）。"
+# 叫人在券商 APP 的委託查詢裡找早上那一筆時給的時段（沒有委託序號才用得到）。
+# 2026-11-30 起進場單在 08:46 送（`main.ORDER_AT`，開盤價晚到就拿到才送），最晚到
+# `entry_cutoff`（08:50），見 docs/adr/0007-order-at-0846.md。
+# 這裡不 import main（會循環）；與時間表不漂移由 tests/test_schedule_matches_timetable.py 守著。
+_ENTRY_ORDER_TIME = "08:46～08:50 之間"
+
+
+def _contract(record) -> str:
+    return f"{record.order_code}（{record.contract_month}）"
+
+
+def _look_up(seq: str, which: str) -> str:
+    """叫人去券商 APP 找那一筆委託。**沒有序號時講怎麼找**，不印空白的序號。"""
+    if seq:
+        return f"到券商 APP 用委託序號 {seq} 查這筆"
+    return f"這筆沒有拿到委託序號：到券商 APP 的委託查詢，找{which}"
+
 
 def build_signal_payload(result: SignalResult, trading_date: date) -> dict:
     """把訊號結果組成 Discord webhook 的 payload。純函式，無 I/O。"""
@@ -72,8 +100,35 @@ def build_order_failed_payload(reason: str, trading_date: date) -> dict:
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "🚨 下單失敗",
         f"原因：{reason}",
-        "訊號已發出，但**委託沒有送出去，帳上不會有部位**——今天不用做任何事。",
+        "訊號已發出，但**委託沒有送出去，OS 今天不會有部位**——不用做任何事。",
         "下午那班也不會有東西要平。",
+    ]
+    return {"content": "\n".join(lines)}
+
+
+def build_entry_state_broken_payload(reason: str, trading_date: date, *,
+                                     would_order: bool) -> dict:
+    """進場時狀態檔讀不懂。純函式，無 I/O。
+
+    刻意不用「下單失敗」那則（2026-11-30 起）：那則的意思是「送不出去」，而這裡是
+    **還沒送就停手**——讀不懂就不知道帳上有沒有 OS 的部位，下單可能變成加倉或反向新倉。
+    本來就不會下單的日子（開關關著、訊號不動作）更不該說「下單失敗」，但仍然要講：
+    壞掉的檔案可能藏著前一天沒平的部位，而早上的「沒有收掉」提醒也因此發不出來。
+
+    不叫人現在做任何事：13:40 出場那班會讀到同一個壞檔，那一則
+    （`build_exit_state_broken_payload`）寫明怎麼找 OS 原本的部位。
+    """
+    did = ("今天的訊號有方向，但**沒有下單**——不知道帳上有沒有 OS 的部位，"
+           "下單可能變成加倉或反向新倉。" if would_order
+           else "今天本來就不會下單（自動下單關著，或訊號是不動作）。")
+    lines = [
+        f"{trading_date.strftime('%Y/%m/%d')} OS",
+        "⚠️ **狀態檔讀不懂**",
+        f"原因：{reason}",
+        "",
+        did,
+        "現在不用在券商 APP 做任何事。13:40 出場那班也會讀不到，屆時會再發一則，"
+        "寫明怎麼找出 OS 原本記的部位。",
     ]
     return {"content": "\n".join(lines)}
 
@@ -81,7 +136,7 @@ def build_order_failed_payload(reason: str, trading_date: date) -> dict:
 def build_order_not_filled_payload(product: str, lots: int, trading_date: date) -> dict:
     """委託送出了，但確認 **0 口成交**。純函式，無 I/O。
 
-    與「下單失敗」不同的是委託**有**送出去；相同的是帳上**確定沒有**部位。
+    與「下單失敗」不同的是委託**有**送出去；相同的是 OS **確定沒有**部位。
     訊息因此不叫人去看帳戶（理由見 `build_order_failed_payload`）。
 
     存在的理由（2026-11-23 補）：這種情況原本只記一行 log、程式照常以 0 結束。
@@ -92,43 +147,7 @@ def build_order_not_filled_payload(product: str, lots: int, trading_date: date) 
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "⚠️ 委託沒有成交",
         f"{product} {lots} 口的市價 IOC 委託送出了，但確認 0 口成交。",
-        "帳上**沒有**部位——今天不用做任何事，下午那班也不會有東西要平。",
-    ]
-    return {"content": "\n".join(lines)}
-
-
-_POSITION_TEXT = {"N": "新倉", "O": "平倉"}
-
-
-def build_exit_did_not_offset_payload(record, exit_type: str, trading_date: date) -> dict:
-    """**下午那筆沒有平到倉。** 純函式，無 I/O。
-
-    券商每一筆回報都會說它對淨部位做了什麼（新倉／平倉）。早上開了就下午平、
-    早上平掉使用者的部位（跨越零）就下午開一口還回去——**必然相反**。
-    兩邊一樣代表下午那筆碰不到早上那口，於是開出一個沒人管的新部位。
-
-    ⚠️ 那個「必然」只在**一筆單純開或純平**時成立，所以 `run_exit` 只在
-    委託 1 口時才比對。2 口以上券商可能拆成平倉＋新倉而只回一個旗標
-    （2026-09-02 實測誤報過一次）。
-
-    最常見的成因：早上那口在盤中被手動平掉了。
-
-    ⚠️ 說「很可能」不說「一定」：程式看不到帳戶，它只知道兩個回報欄位不對勁。
-    台指期是淨額計算，帳上實際剩什麼還牽涉到使用者自己的部位。
-    把話說死，錯一次使用者就不會再信這則訊息了。
-    """
-    side = _SIDE_TEXT.get(record.side, record.side)
-    back = _SIDE_TEXT.get(record.exit_side, record.exit_side)
-    lots = record.lots if record.lots is not None else record.requested_lots
-    lines = [
-        f"{trading_date.strftime('%Y/%m/%d')} OS",
-        "🚨 **下午那筆沒有平到倉**",
-        "",
-        f"早上 {side} {lots} 口 → 券商記「{_POSITION_TEXT.get(record.entry_position_type, record.entry_position_type)}」",
-        f"下午 {back} {lots} 口 → 券商記「{_POSITION_TEXT.get(exit_type, exit_type)}」",
-        "",
-        f"兩筆一樣，代表下午沒平到早上那口。帳上很可能多一口沒人管的 {record.order_code}，"
-        "而今天已經沒有排程會處理它了——請自行確認並平掉。",
+        "OS 今天**沒有**部位——不用做任何事，下午那班也不會有東西要平。",
     ]
     return {"content": "\n".join(lines)}
 
@@ -148,22 +167,55 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
     為什麼需要它：2026-08-24 進場倉別改成「自動」之後，反向委託會把
     帳上的舊部位**安靜地**吃掉。在那之前「新倉」會退單（代碼 980），
     大聲失敗——但那是券商規則的副作用，不是我們的設計。
+
+    ⚠️ **只發一次，而且只發給「沒被告知過」的部位**（2026-11-15）。13:40 的告警送到時，
+       那些口數就記成交給使用者（`handed_over`），不會走到這裡；這則送到之後
+       呼叫端也照樣記下來。所以會收到這則的，只有那天 13:40 沒跑、中途結束、或告警
+       沒送出去的部位——不記的話，沒成交的日子每天早上都會再叫人平一次。
+    ⚠️ **合約已經結算就不叫人送單**：交易所已經平掉了，送單只會在下一個月份開新倉。
     """
-    lots = record.lots if record.lots is not None else record.requested_lots
-    known = record.lots is not None
     day = str(record.trading_day)
+    day_text = f"{day[:4]}/{day[4:6]}/{day[6:]}"
+    side = _SIDE_TEXT.get(record.side, record.side)
+    close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
+    seq_text = f"委託序號 {record.order_seq}" if record.order_seq else "沒有拿到委託序號"
+    if record.uncertain_entry:
+        what = (f"{day_text} 的 {side} {record.requested_lots} 口 {_contract(record)}"
+                f"（{seq_text}，成交幾口當時就沒問到）")
+        action = (_look_up(record.order_seq,
+                           f"{day_text} {_ENTRY_ORDER_TIME}{side} {record.requested_lots} 口 "
+                           f"{record.order_code} 的那一筆")
+                  + f"成交了幾口，請自行{close}那個口數（0～{record.requested_lots} 口）。")
+    elif record.uncertain_exit:
+        what = f"{day_text} 的 {_contract(record)}：出場委託（{seq_text}）不知道成交幾口"
+        action = (_look_up(record.order_seq,
+                           f"{day_text} 13:40 左右{close} {record.order_code} 的那一筆")
+                  + f"：委託口數減掉成交口數，就是還要自行{close}的口數。")
+    else:
+        what = f"{day_text} 的 {side} {record.lots} 口 {_contract(record)}"
+        action = f"請自行送出：**{close} {record.lots} 口 {record.order_code}**（{record.contract_month}）。"
+
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "⚠️ **前一個交易日的部位沒有收掉**",
         "",
-        f"{day[:4]}/{day[4:6]}/{day[6:]} 的 "
-        f"{_SIDE_TEXT.get(record.side, record.side)} {lots} 口 {record.order_code}"
-        + ("" if known else "（委託量，實際成交幾口當時就沒問到）"),
+        what,
         "",
-        "**這一口可能還在你帳上**，請確認並自行處理。",
-        "今天照常交易——程式進出等量，不會動到它。",
+    ]
+    if record.last_trading_day < int(trading_date.strftime("%Y%m%d")):
+        lines.append(f"這個合約 {record.last_trading_day} 已經結算，部位由交易所以結算價平掉了，"
+                     "**不用送任何委託**。")
+    else:
+        lines += [
+            "那天 13:40 OS 沒有平倉，也沒有成功發出告警叫你處理"
+            "（例如電腦沒開、程式中途結束、Discord 沒送出去），所以它很可能還在帳上。",
+            action,
+            _ONLY_THESE_LOTS,
+            "如果其實已經處理過了，就什麼都不用做。",
+        ]
+    lines += [
         "",
-        "今天若有成交，這筆紀錄會被覆蓋，之後就不會再提醒。",
+        "這則只發一次。今天照常交易——程式進出等量，不會動到它。",
     ]
     return {"content": "\n".join(lines)}
 
@@ -196,24 +248,79 @@ def build_entry_too_late_payload(signal: str, decided_at, cutoff, trading_date: 
     return {"content": "\n".join(lines)}
 
 
-def build_fill_unknown_payload(record, reason: str, trading_date: date) -> dict:
+_RUN_EXIT_BY_HAND = "手動執行一次 OS 的出場（run_stage.cmd exit）"
+
+
+def build_fill_unknown_payload(record, reason: str, trading_date: date, *,
+                               late: bool = False) -> dict:
     """**委託送出去了，但不知道成交幾口。** 純函式，無 I/O。
 
-    這是所有訊息裡最需要使用者立刻行動的一則，所以講的是「去做什麼」，
-    不是「發生了什麼錯誤」。與「下單失敗」刻意用不同的字眼與圖示——
-    那一則的正確反應是「不用管」，這一則是「馬上去看帳戶」。
+    與「下單失敗」刻意用不同的字眼與圖示：那一則確定沒有部位。
+
+    ⚠️ **這一則叫人「現在不要平」**（2026-11-15）。原本寫「今天下午不會自動平倉——
+       需要你自己處理」，但 ticket 09 之後 13:40 會先用委託序號查，查到就照常平倉。
+       照著先手動平的話，13:40 會再平一次，開出一個反向新倉。
+       查不到時 13:40 會發 `build_exit_blocked_payload`，那一則才寫明要平幾口——
+       **要人動手的指示只有一個出處**，兩則都叫人平，照做兩次就是反向新倉。
+       等到 13:40 不吃虧：OS 本來就持有到 13:40。
+       13:40 查到並平倉時會回一句（`build_entry_resolved_payload`），所以兩則都沒收到
+       就代表出場那班沒跑——這一則要講那時候怎麼辦。
+
+    `late`：早班在 13:40 之後重跑（重開機補跑），而這筆還沒交給使用者。那時「13:40 會先查」
+    已經不對了，要講的是現在去跑一次出場（2026-11-15 安全審查）。
     """
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "❓ 已送出委託，但**收不到成交回報**",
-        f"商品：{record.order_code}（{record.contract_month}）",
-        f"方向：{_SIDE_TEXT.get(record.side, record.side)}",
+        f"商品：{_contract(record)}",
+        f"委託：{_SIDE_TEXT.get(record.side, record.side)} {record.requested_lots} 口，"
+        f"委託序號 {record.order_seq or '（未取得）'}",
         f"原因：{reason}",
         "",
-        "**請人工確認帳戶實際部位。** 系統不知道成交了幾口，",
-        "因此今天下午不會自動平倉——需要你自己處理。",
     ]
+    if record.last_trading_day == record.trading_day:
+        # 結算日出場那班不送單也不查（`main.run_exit`），部位由交易所結算。
+        lines += [
+            "**現在不用處理，也不要自己平。**",
+            "今天是結算日：OS 的部位會由交易所以最後結算價平掉，不必送任何委託。"
+            "出場那班會再發一則，到時用委託序號對帳就好。",
+        ]
+    elif late:
+        lines += [
+            "**不要自己平。**已經過了 13:40，出場那班沒有處理這筆（電腦沒開，或程式中途結束）。",
+            f"請{_RUN_EXIT_BY_HAND}：它會先用委託序號查，查到就平倉並回一則確認；"
+            "查不到會發一則「不確定持有幾口」，寫明要平幾口，照那則做。",
+        ]
+    else:
+        lines.append("**現在不用處理，也不要自己平。**")
+        if record.order_seq:
+            lines += [
+                "13:40 出場時會先用委託序號向券商查這筆成交了幾口：查到就照常平倉，並回一則確認；"
+                "查不到會再發一則「不確定持有幾口」，寫明要平幾口，到時照那則做。",
+                "先自己平的話，13:40 查到成交會再平一次，開出一個反向新倉。",
+            ]
+        else:
+            lines.append(
+                "這筆沒有拿到委託序號，13:40 查不到成交了幾口，會再發一則「不確定持有幾口」，"
+                "寫明怎麼找這筆委託、要平幾口，到時照那則做。")
+        lines.append(f"13:45 前這兩種都沒收到，代表出場那班沒跑：請{_RUN_EXIT_BY_HAND}。")
     return {"content": "\n".join(lines)}
+
+
+def build_entry_resolved_payload(record, lots: int, trading_date: date) -> dict:
+    """早上那筆「收不到成交回報」，13:40 查到了答案並照常了結。
+
+    **例行出場不發訊息，這是唯一的例外**：早上那則叫人「現在不要平，13:40 會先查」，
+    不回一句的話，13:40 的沉默分不出「平好了」與「出場沒跑」（2026-11-15 安全審查）。
+    """
+    head = f"{trading_date.strftime('%Y/%m/%d')} OS"
+    seq = record.order_seq or "（未取得）"
+    if lots == 0:
+        body = f"✅ 早上那筆（委託序號 {seq}）查到了：**沒有成交**，今天沒有部位，什麼都不用做。"
+    else:
+        body = (f"✅ 早上那筆（委託序號 {seq}）查到了：成交 {lots} 口，"
+                f"13:40 已照常平倉，什麼都不用做。")
+    return {"content": f"{head}\n{body}"}
 
 
 def build_exit_failed_payload(record, reason: str, trading_date: date) -> dict:
@@ -230,6 +337,9 @@ def build_exit_failed_payload(record, reason: str, trading_date: date) -> dict:
         "",
         f"請立刻手動送出：**{_SIDE_TEXT.get(exit_side, exit_side)} {record.lots} 口 "
         f"{record.order_code}**（{record.contract_month}）",
+        _ONLY_THESE_LOTS,
+        _DEADLINE,
+        _HANDED_OVER,
         "",
         f"原因：{reason}",
     ]
@@ -250,27 +360,67 @@ def build_partial_exit_payload(record, remaining: int, trading_date: date) -> di
         f"還剩 **{remaining} 口**未平。請手動送出："
         f"**{_SIDE_TEXT.get(exit_side, exit_side)} {remaining} 口 "
         f"{record.order_code}**（{record.contract_month}）",
+        _ONLY_THESE_LOTS,
+        _DEADLINE,
+        _HANDED_OVER,
     ]
     return {"content": "\n".join(lines)}
 
 
-def build_exit_blocked_payload(record, trading_date: date) -> dict:
-    """狀態是「不確定」，所以**刻意不出場**。
+def build_exit_blocked_payload(record, trading_date: date, *, looked_up: bool = True) -> dict:
+    """早上那筆進場單是「不確定」，13:40 也沒能查到成交幾口，所以**刻意不出場**。
 
     這不是失敗，是拒絕猜測——不知道持有幾口就下單，可能開出反向新倉，
     比什麼都不做更糟。訊息要講清楚「系統為什麼不動」，否則看起來像壞掉。
+
+    但「不知道」的只有程式：委託序號拿到券商 APP 一查就知道成交了幾口。
+    所以訊息寫明要送的單——方向、合約、口數的範圍、去哪裡查確切的數字——
+    而不是叫人「確認帳戶實際部位」：APP 上的淨部位混著使用者自己與 PTS 的口數
+    （2026-11-15）。
+
+    `looked_up=False`：自動下單開關關著，13:40 刻意不查（不碰下單元件），不可以講成「查不到」。
     """
+    side = _SIDE_TEXT.get(record.side, record.side)
+    close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "❓ **不確定持有幾口，因此沒有自動平倉**",
         "",
-        f"早上送出過 {record.order_code}（{record.contract_month}）"
-        f"{_SIDE_TEXT.get(record.side, record.side)} {record.requested_lots} 口的委託，"
-        "但沒有收到成交回報。",
+        f"早上送出過 {_contract(record)}{side} {record.requested_lots} 口的委託，"
+        "但沒有收到成交回報，"
+        + ("13:40 也沒能向券商查到成交了幾口。" if looked_up
+           else "而自動下單已關閉，13:40 沒有向券商查。"),
         f"委託序號：{record.order_seq or '（未取得）'}",
         "",
-        "**請人工確認帳戶實際部位並自行平倉。**",
-        "系統不知道成交了幾口，猜一個數字下單可能開出反向新倉。",
+        f"**請自行{close} {_contract(record)}，口數＝這筆委託實際成交的口數"
+        f"（0～{record.requested_lots} 口）。**",
+        _look_up(record.order_seq,
+                 f"今天 {_ENTRY_ORDER_TIME}{side} {record.requested_lots} 口 {record.order_code} 的那一筆")
+        + f"成交了幾口，就{close}幾口；一口都沒成交就什麼都不用做。",
+        _ONLY_THESE_LOTS,
+        _DEADLINE,
+        _HANDED_OVER,
+    ]
+    return {"content": "\n".join(lines)}
+
+
+def build_exit_switched_off_payload(record, trading_date: date) -> dict:
+    """自動下單在進場之後被關掉，所以 13:40 沒有平倉。**部位確定還在。**
+
+    原本這裡借用 `build_exit_blocked_payload`，講的是「早上的委託沒有收到成交回報」——
+    那不是事實：這筆早上已經確認成交，口數是知道的。叫人去「確認帳戶」只會讓他
+    在一個混著別人口數的淨部位裡找答案（2026-11-15 拆開）。
+    """
+    close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
+    lines = [
+        f"{trading_date.strftime('%Y/%m/%d')} OS",
+        "🚨 **自動下單已關閉，13:40 沒有平倉，部位還在**",
+        "",
+        f"請自行送出：**{close} {record.lots} 口 {record.order_code}**（{record.contract_month}）",
+        f"如果你已經自己平掉這 {record.lots} 口，就什麼都不用做。",
+        _ONLY_THESE_LOTS,
+        _DEADLINE,
+        _HANDED_OVER,
     ]
     return {"content": "\n".join(lines)}
 
@@ -303,13 +453,23 @@ def build_settlement_uncertain_payload(record, trading_date: date) -> dict:
     ]
     return {"content": "\n".join(lines)}
 
-def build_exit_unknown_payload(record, reason: str, trading_date: date) -> dict:
+def build_exit_unknown_payload(record, reason: str, trading_date: date, *,
+                               exit_seq: str, known_filled: int = 0) -> dict:
     """出場單送出去了，但**收不到回報**——不知道平掉沒有。
 
     與「出場失敗」刻意分開：那一則的意思是「確定沒平，請照著送這張單」，
-    這一則是「**可能平了也可能沒平，先去看帳戶再決定**」。
+    這一則是「**可能平了也可能沒平，查過再補**」。
     照著失敗那則的指示盲送，若原本已經平掉就是開出反向新倉。
+
+    要補的口數＝出場單沒成交的口數，拿出場單的委託序號到券商 APP 一查就知道
+    （委託口數減成交口數）。**`exit_seq` 是出場單的序號，刻意由呼叫端給**：
+    第一次發的時候 `record.order_seq` 還是早上**進場單**的序號，拿那個去查，
+    會查到早上全部成交，算出「0 口要補」，部位就這樣過夜。
     """
+    close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
+    left = ("**還沒平的口數＝這筆出場委託沒有成交的口數"
+            + (f"（0～{record.lots - known_filled} 口）" if record.lots is not None else "")
+            + "。**")
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "❓ **出場委託已送出，但收不到回報**",
@@ -331,17 +491,24 @@ def build_exit_unknown_payload(record, reason: str, trading_date: date) -> dict:
         #    時有數字（那時 record 還是 CONFIRMED），重跑讀回來就沒有了。
         #    印出 `None` 比不印更糟——這則訊息的用途正是叫人拿數字去對帳。
         + (f"{record.lots} 口" if record.lots is not None
-           else "口數見第一次那則通知（狀態檔不留不確定的口數）"),
+           else "口數見第一次那則通知（狀態檔不留不確定的口數）")
+        + f"，委託序號 {exit_seq or '（未取得）'}",
         f"原因：{reason}",
         "",
-        "**請先確認帳戶實際部位再決定要不要補單。**",
-        "系統不知道這筆平掉沒有——盲目再送一次，若原本已經平掉就是開出反向新倉。",
+        left,
+        _look_up(exit_seq, f"今天 13:40 左右{close} {record.order_code} 的那一筆")
+        + f"：委託口數減掉成交口數，就是還要自行{close}的口數；全部成交就什麼都不用做。",
+        "不要照原本的口數再送一次：若原本已經平掉，就是開出反向新倉。",
+        _ONLY_THESE_LOTS,
+        _DEADLINE,
+        _HANDED_OVER,
     ]
     return {"content": "\n".join(lines)}
 
 
 def build_reconciliation_payload(trading_day: int, mismatches) -> dict:
-    """隔日對帳發現前一交易日的開盤價與期交所對不上。
+    """對帳發現 `trading_day` 那天的開盤價與期交所對不上（通常是前一交易日，
+    也可能是之前因期交所出錯而補對的日子——每一天各發一則）。
 
     **這一則是給人追查用的，所以兩邊的數字都要寫出來。**
     只說「不一致」的話，收到的人還是得自己去期交所查一次才知道差多少、
@@ -440,14 +607,35 @@ def build_exit_state_broken_payload(reason: str, trading_date: date) -> dict:
 
     刻意不共用「今日無訊號」那則——那句話在 13:40 出現只會讓人以為今天沒事，
     而真相是「可能有部位，但我讀不到記錄」。
+
+    口數從 log 找：每次寫狀態檔都會記一行「OS 部位：」，直接寫著要送的單
+    （`state.position_line`）。不叫人「確認帳戶」：APP 上的淨部位混著使用者自己
+    與 PTS 的口數，看不出哪幾口是 OS 的（2026-11-15）。
+    先看出場、再看進場：同一天出場一定在進場之後，最後寫的那一行才是現況。
+
+    ⚠️ 讀不到檔就記不下「已交給使用者」，重跑會再發這一則——所以要講「做過就不用再做」。
+    ⚠️ 那一行寫著合約的最後交易日：今天就是（或已過）最後交易日時，合約已經或即將由交易所
+       結算，照那一行送單只會在下一個月份開新倉（2026-11-15 安全審查）。
     """
+    day = trading_date.strftime("%Y%m%d")
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",
         "🚨 **出場時讀不到部位記錄**",
         f"原因：{reason}",
         "",
-        "**請人工確認帳戶是否有未平倉部位。**",
         "系統無法判斷今天有沒有進場，因此沒有送出任何委託。",
+        "",
+        f"**OS 今天的部位記在 log 裡：**先在 `logs\\exit-{day}.log` 找最後一行「OS 部位：」，"
+        f"那份沒有這一行，再到 `logs\\entry-{day}.log` 找，照那一行寫的做：",
+        f"・那一行的「最後交易日」是 {day} 或更早：合約由交易所結算，什麼都不用送。",
+        "・寫「還沒平——要平就買進／賣出 N 口」：自行送出那張單。",
+        "・寫「不確定」：照那一行，到券商 APP 用委託序號查要平幾口。",
+        "・寫「已交給你手動平」：照當時那則 OS 告警做，做過了就不用再做。",
+        "・寫「已了結」或「沒有」，或兩份 log 都找不到這一行：今天沒有 OS 的部位，什麼都不用做。",
+        "（這一班若是隔天才補跑，看前一個交易日的那兩份 log。）",
+        _ONLY_THESE_LOTS,
+        _DEADLINE,
+        "已經照之前同樣的一則平過，就什麼都不用做。",
     ]
     return {"content": "\n".join(lines)}
 

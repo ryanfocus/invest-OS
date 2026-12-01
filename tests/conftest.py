@@ -57,18 +57,22 @@ def logs_never_touch_the_real_directory(tmp_path_factory, monkeypatch):
     刪的範圍剛好與正式環境相同（30 天）所以沒有造成實害，但那是巧合——
     任何人把保留天數調小來測一下，就會清掉真的交易記錄。
 
-    導開的是**兩個** `LOGS_PATH`：`housekeeping` 的（broker 在執行期查它）
-    與 `main` 的（`from ... import` 複製了一份，改前者不會動到後者）。
+    兩個路徑都只在 `housekeeping` 裡：`LOGS_PATH`（broker 在執行期查它，清理也用它）與
+    `LEGACY_CAPITAL_LOG_PATH`（群益元件 2026-11-30 以前寫 log 的舊資料夾，Python 安裝目錄下）。
+    2026-11-30 以前 `main` 另外 import 了一份 `LOGS_PATH`，兩份都得導開；現在清理統一由
+    `housekeeping.purge_logs` 在呼叫時讀全域變數，`main` 不再持有路徑。
+    ⚠️ `setattr` 刻意不加 `raising=False`：常數改了名字的話這裡會直接紅，
+       而不是安靜地不導開、讓測試去刪這台機器上真的元件 log。
     """
     import housekeeping
-    import main as main_module
 
     # ⚠️ **不放在 `tmp_path` 底下。** 有測試會斷言 `tmp_path` 裡有哪些東西
     #    （狀態檔沒留下暫存檔、清理只碰指定目錄），多一個 `logs/` 就會讓
     #    它們無緣無故變紅——而紅的原因與它們要守的事情完全無關。
     logs = tmp_path_factory.mktemp("logs")
     monkeypatch.setattr(housekeeping, "LOGS_PATH", str(logs))
-    monkeypatch.setattr(main_module, "LOGS_PATH", str(logs))
+    monkeypatch.setattr(housekeeping, "LEGACY_CAPITAL_LOG_PATH",
+                        str(tmp_path_factory.mktemp("CapitalLog")))
     return logs
 
 

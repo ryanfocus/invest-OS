@@ -8,7 +8,7 @@
   券商回覆的原始存檔  含**未遮罩的期貨帳號**
   群益元件自己寫的   Center.log / Reply.log 等，**內含使用者的身分證字號**
 
-最後那一種是 2026-08-21 才發現的：群益的 COM 元件會自己往工作目錄寫日誌，
+最後那一種是 2026-08-21 才發現的：群益的 COM 元件會自己寫日誌（2026-11-30 起導到 `logs/capital/`），
 檔名與內容我們都控制不了。它會一直長，而且帶著個資。
 
 所以清理不只是「省空間」，是**限制敏感資料留在磁碟上的時間**。
@@ -79,14 +79,9 @@ def test_the_count_of_removed_files_is_returned(tmp_path):
 def test_subdirectories_are_left_alone(tmp_path):
     """**只刪檔案，不刪目錄。**
 
-    群益的元件會在工作目錄下建子資料夾（例如 CapitalLog）。
-    遞迴刪目錄的風險與收益完全不成比例——那個資料夾可能不是我們的。
-
-    ⚠️ **突變測試誠實地告訴我這條殺不掉那個守衛**：拿掉 `is_file` 判斷，
-    這條測試照樣過。因為 `os.remove` 本來就刪不掉目錄，會拋例外而被攔下來。
-    所以那個守衛**不改變行為**，它防的是「每天為每個子資料夾印一行
-    『刪不掉』」的噪音——而本專案的測試標準明訂不測 log 內容。
-    留著這條測試是為了釘住「目錄要活著」這個結果本身。
+    群益的元件會在 log 目錄下建子資料夾（例如 CapitalLog）。2026-11-30 起清理會往下層找
+    **檔案**，但目錄一個都不刪：刪目錄的風險與收益完全不成比例——那個資料夾可能不是我們的。
+    （`os.walk` 只把檔案交給刪除那一步，目錄根本不會被拿去 `os.remove`。）
     """
     sub = tmp_path / "CapitalLog"
     sub.mkdir()
@@ -166,3 +161,63 @@ def test_the_whole_thing_never_raises(tmp_path):
         assert purge_old_logs(str(tmp_path)) == 0
     finally:
         housekeeping.os.scandir = real
+
+
+# --- 群益元件的 log（2026-11-30）---
+#
+# 元件的 log 含身分證字號。原本它寫在「執行檔所在目錄」的 `CapitalLog`——用 venv 跑時那是
+# Python 的安裝目錄，清理只掃 `logs/` 一層，從 2026-08-06 起一個都沒清過（11-30 有 376 個檔）。
+# 現在 `CapitalBroker` 把它導到 `logs/capital/`（元件可能再建一層），清理往下層找；
+# 舊的那個資料夾在正式執行時也一起清，直到裡面的舊檔清光。
+
+
+def test_files_in_subfolders_are_purged_too(tmp_path):
+    nested = tmp_path / "capital" / "CapitalLog"
+    nested.mkdir(parents=True)
+    old = _aged(nested, "20261001_Center.log", days_old=LOG_RETENTION_DAYS + 1)
+    fresh = _aged(nested, "Center.log", days_old=0)
+    assert purge_old_logs(str(tmp_path)) == 1
+    assert not os.path.exists(old)
+    assert os.path.exists(fresh)
+    assert nested.is_dir(), "資料夾是元件建的，留著"
+
+
+def test_a_production_entry_run_also_clears_the_old_component_log_folder(monkeypatch, tmp_path):
+    """正式執行（沒傳 `logs_path`）時，Python 安裝目錄下舊的 `CapitalLog` 也要清。
+    conftest 已經把那個路徑導到暫存目錄——測試不會刪到真的檔。"""
+    import housekeeping
+    import main as main_module
+    from conftest import CONTRACTS, ON_TIME, RecordingNotifier, make_config, observations_path, state_path
+    from broker import OpenPrices
+    from broker.fake import FakeBroker
+    from datetime import date
+
+    legacy = housekeeping.LEGACY_CAPITAL_LOG_PATH
+    old = _aged(legacy, "20260806_Center.log", days_old=LOG_RETENTION_DAYS + 90)
+    fresh = _aged(legacy, "Center.log", days_old=0)
+    main_module.run_entry(
+        make_config(), today=date(2026, 8, 10),
+        broker=FakeBroker(script=[OpenPrices(tx=42331, mtx=42298, tmf=42265)], contracts=CONTRACTS),
+        notify=RecordingNotifier(), sleep=lambda _s: None, now=ON_TIME,
+        state_path=state_path(), observations_path=observations_path(),
+        fetch_official=lambda day: None,
+    )
+    assert not os.path.exists(old)
+    assert os.path.exists(fresh)
+
+
+def test_the_old_component_log_folder_is_beside_the_program_that_actually_runs(monkeypatch):
+    """元件把 log 寫在「執行檔所在目錄」：打包版是 osmain.exe 旁邊，venv 是 Python 本體旁邊。"""
+    import sys
+
+    import housekeeping
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", os.path.join("C:\\", "OS", "osmain.exe"))
+    assert housekeeping._legacy_capital_log_path() == os.path.join("C:\\", "OS", "CapitalLog")
+
+    monkeypatch.delattr(sys, "frozen")
+    monkeypatch.setattr(sys, "executable", os.path.join("D:\\", "os", ".venv", "Scripts", "python.exe"))
+    monkeypatch.setattr(sys, "_base_executable", os.path.join("C:\\", "Python312", "python.exe"),
+                        raising=False)
+    assert housekeeping._legacy_capital_log_path() == os.path.join("C:\\", "Python312", "CapitalLog")

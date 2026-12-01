@@ -62,6 +62,9 @@ _SKCENTER_CLSID = "{AC30BAB5-194A-4515-A8D3-6260749F8577}"
 # 報價主機的連線狀態代碼：收到它才代表商品資料下載完成
 _STOCKS_READY = 3003
 
+# 登入回 2003 SK_WARNING_LOGIN_ALREADY「ID已登入，無需重覆登入」：已經是登入狀態，不是被拒
+_LOGIN_ALREADY = 2003
+
 # 商品清單的市場別：0 上市、1 上櫃、2 期貨、3 選擇權
 _MARKET_FUTURES = 2
 
@@ -134,8 +137,12 @@ class _ReplyEvents:
     """公告與委託回報的接收端。官方要求登入前註冊，且 OnReplyMessage 必須回傳 -1。
 
     **也負責記錄回報連線的真實狀態。** `SKReplyLib_ConnectByID` 回 0
-    只代表「請求已受理」——官方文件把 `OnConnect` / `OnComplete` 列為它的
-    通知事件，連線結果是**非同步**回來的。
+    只代表「請求已受理」——連線結果是**非同步**回來的。
+
+    ⚠️ **這個版本的回報走 Solace**，連線事件是 `OnSolaceReplyConnection` /
+    `OnSolaceReplyDisconnect`（說明書 4-3-h、4-3-i），不是 `OnConnect` / `OnDisconnect`。
+    2026-11-30 以前只掛了後兩個：每天都印「回報連線狀態未知」，盤中斷線也偵測不到。
+    舊的兩個留著（同一個介面裡還有，元件換版時哪個會觸發說不準），行為相同。
 
     連線若靜默失敗，程式會照常送單、然後永遠等不到 `OnNewData`
     → 每一天都變成「不確定」→ 每天都要人介入。那正是 ticket 09 要消滅的處境。
@@ -154,7 +161,7 @@ class _ReplyEvents:
     def OnNewData(self, bstrUserID, bstrData):
         self.rows.append(bstrData)
 
-    def OnConnect(self, bstrUserID, nErrorCode):
+    def OnSolaceReplyConnection(self, bstrUserID, nErrorCode):
         self.connected = nErrorCode == 0
         if not self.connected:
             self.connect_error = f"回報連線失敗，代碼 {nErrorCode}"
@@ -162,14 +169,18 @@ class _ReplyEvents:
         else:
             logger.info("回報連線已建立")
 
-    def OnDisconnect(self, bstrUserID, nErrorCode):
+    def OnSolaceReplyDisconnect(self, bstrUserID, nErrorCode):
         # 中途斷線與「從未連上」的後果一樣：收不到推播。
         self.connected = False
         self.connect_error = f"回報連線中斷，代碼 {nErrorCode}"
         logger.error("%s", self.connect_error)
 
+    OnConnect = OnSolaceReplyConnection
+    OnDisconnect = OnSolaceReplyDisconnect
+
     def OnComplete(self, bstrUserID):
-        pass
+        # 連上時伺服器會先補送過去的回報，補完送這個（2026-11-07 實測）。只記進 log。
+        logger.info("回報回補完成")
 
 
 class _CenterEvents:
@@ -276,6 +287,7 @@ class CapitalBroker:
         # 查法見 tools/verify_login.py。
         self._account = account
         self._handlers: list = []      # 事件 handler 要留著，被回收就收不到事件了
+        self._logged_in = False
         self._monitoring = False
         self._subscribed = False
         self._order_ready = False
@@ -285,11 +297,12 @@ class CapitalBroker:
         self._order_initialized = False
         self._cert_read = False
         self._reply_requested = False
-        # 券商回覆的原始存檔要寫到哪。可覆寫，讓測試用 tmp_path。
-        # ⚠️ 內容未遮罩（含期貨帳號）——`logs/` 在 .gitignore 內，
+        # `logs/`：券商回覆的原始存檔寫在這裡，群益元件自己的 log 寫在底下的 `capital/`。
+        # 可覆寫，讓測試用 tmp_path。
+        # ⚠️ 內容未遮罩（期貨帳號、身分證字號）——`logs/` 在 .gitignore 內，
         #    且由 housekeeping.purge_old_logs 於 30 天後清除。
         from housekeeping import LOGS_PATH
-        self._replies_dir = LOGS_PATH
+        self._logs_dir = LOGS_PATH
 
     # --- 內部：COM 生命週期 ---
 
@@ -311,6 +324,8 @@ class CapitalBroker:
 
         self._sk = sk
         self._center = comtypes.client.CreateObject(sk.SKCenterLib, interface=sk.ISKCenterLib)
+        # 最先做（說明書 4-1-1）：元件的 log 含身分證字號，導到會被清理的 logs/capital/。
+        self._redirect_component_logs()
         reply = comtypes.client.CreateObject(sk.SKReplyLib, interface=sk.ISKReplyLib)
         self._quote = comtypes.client.CreateObject(sk.SKQuoteLib, interface=sk.ISKQuoteLib)
         self._order = comtypes.client.CreateObject(sk.SKOrderLib, interface=sk.ISKOrderLib)
@@ -333,6 +348,27 @@ class CapitalBroker:
             comtypes.client.GetEvents(self._quote, self._quote_events),
         ]
         self._reply = reply
+
+    def _redirect_component_logs(self) -> None:
+        """把群益元件自己寫的 log 導到 `logs/capital/`（2026-11-30，照 invest-PTS 的做法）。
+
+        不設定的話它寫進「執行檔所在目錄」的 `CapitalLog\\`——用 venv 跑時是 Python 的安裝目錄，
+        不在 `logs/` 底下，從 2026-08-06 起沒人清過。導進 `logs/` 之後就跟著 30 天清理走
+        （元件可能在底下再建一層，`housekeeping.purge_old_logs` 會往下找）。
+
+        失敗只記 error、不擋登入：log 寫錯地方是個資保存期限的問題，不會讓交易出錯。
+        """
+        log_dir = os.path.join(self._logs_dir, "capital")
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            code = self._center.SKCenterLib_SetLogPath(log_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("群益元件的 log 導不到 %s（%s：%s），它會寫回執行檔所在目錄",
+                         log_dir, type(exc).__name__, exc)
+            return
+        if code != 0:
+            logger.error("群益元件的 log 路徑設定失敗（%s），它會寫回執行檔所在目錄",
+                         self._message(code))
 
     def _pump_until(self, predicate, seconds: float) -> bool:
         """COM 事件需要訊息幫浦才會觸發。官方範例靠 tkinter 的 mainloop，我們自己打。"""
@@ -358,22 +394,36 @@ class CapitalBroker:
     def login(self) -> None:
         """**只做身分驗證**。失敗一律 raise LoginFailed（重試無用，要人處理）。
 
+        **可以叫第二次**：已經登入就直接回來。出場那班在「早上不確定」的日子會叫兩次——
+        先為了查成交（`main._resolve_uncertain`），查到口數後送單前又一次。
+        群益對第二次回 2003 SK_WARNING_LOGIN_ALREADY「ID已登入，無需重覆登入」
+        （說明書 3.登入）；在 2026-11-30 以前它被當成失敗，查到答案的那天反而變成
+        「出場登入失敗」、交給使用者手動平。假 broker 本來就可以重複登入。
+
         ⚠️ 報價主機的連線**刻意不放在這裡**。那是會暫時性失敗的東西
         （主機忙、網路抖動），歸類成 LoginFailed 會讓它跳過重試階梯直接以錯誤結束——
         一次小抖動就會賠掉整天的訊號。它屬於報價那一側的可重試範圍
         （`QuoteNotReady`，由 `main` 的取商品清單與取開盤價兩段重試）。
         """
+        if self._logged_in:
+            return
         self._ensure_com()
 
         # 第三個參數 "Y" 才會啟用報價元件
         code = self._center.SKCenterLib_LoginSetQuote(self._user_id, self._password, "Y")
-        if code != 0:
+        if code not in (0, _LOGIN_ALREADY):
             raise LoginFailed(self._message(code))
-        logger.info("群益登入成功")
+        if code == _LOGIN_ALREADY:
+            logger.info("群益已是登入狀態（%s）", self._message(code))
+        else:
+            logger.info("群益登入成功")
 
         # 聲明書狀態是登入後非同步查回來的，沒等它就連報價主機會拿到 2018
         self._center.SKCenterLib_RequestAgreement(self._user_id)
         self._pump_for(2.0)
+        # 最後才記：上面任何一步拋出例外，下一次 login() 會從頭再做一次
+        # （那時群益回 2003，照樣算登入成功，聲明書也會再查一次）。
+        self._logged_in = True
 
     def _ensure_quote_connection(self) -> None:
         """連上報價主機並訂閱三個商品。失敗一律 QuoteNotReady——這些都值得重試。"""
@@ -397,7 +447,7 @@ class CapitalBroker:
 
         市場別 2 = 期貨（0 上市、1 上櫃、3 選擇權）。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise ProductListUnavailable("尚未登入")
 
         self._ensure_quote_connection()
@@ -436,7 +486,7 @@ class CapitalBroker:
         `GetFulfillReport` 沒有。所以先用序號換出委託書號，再拿它去比對成交。
 
         ⚠️ **中間一定要隔五秒**，官方文件明載「限制每次查詢間需間隔五秒」。
-        這條後備路徑因此最少要 5 秒——進場那班（開盤價一到就下單）還很寬裕，但別搬到更緊的時窗。
+        這條後備路徑因此最少要 5 秒——進場那班（08:46 下單，界線 08:50）還很寬裕，但別搬到更緊的時窗。
 
         **這個函式不拋例外。** 它是失敗路徑上的補救措施，自己再炸一次的話，
         原本只是「不確定」的一天會變成整班掛掉。
@@ -481,7 +531,7 @@ class CapitalBroker:
         ⚠️ **事件接收端用完就放掉。** 它只在這條路上存在，不會留在每天下單的
         那條路徑上——那條路是唯一會動到錢的地方，不該為了一個查詢功能多掛東西。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise LoginFailed("尚未登入")
 
         import comtypes.client
@@ -549,8 +599,8 @@ class CapitalBroker:
                 raise OrderFailed(f"回報連線失敗，{self._message(code)}")
             self._reply_requested = True
 
-            # ⚠️ **回 0 只代表「請求已受理」。** 連線結果由 OnConnect 非同步送回，
-            #    所以要跑一下訊息幫浦讓事件有機會進來。
+            # ⚠️ **回 0 只代表「請求已受理」。** 連線結果由 OnSolaceReplyConnection
+            #    非同步送回，所以要跑一下訊息幫浦讓事件有機會進來。
             #
             #    連不上**不擋下單**：ticket 09 的查詢是獨立的後備管道，
             #    推播壞掉時它還救得回來。擋下來反而是把「今天可能沒訊號」
@@ -561,7 +611,7 @@ class CapitalBroker:
                 logger.error("%s。推播收不到時將改用成交查詢（ticket 09）",
                              self._reply_events.connect_error)
             elif self._reply_events.connected is None:
-                logger.warning("回報連線狀態未知（OnConnect 尚未回來）")
+                logger.warning("回報連線狀態未知（連線事件 1 秒內沒有回來）")
 
         # 群益要求下單前先查過帳號，即使我們用的是 .env 指定的那一個
         code = self._order.GetUserAccount()
@@ -594,7 +644,7 @@ class CapitalBroker:
         說成「確定沒有部位」的話，上層不會寫狀態檔，13:40 那班會以為今天沒進場。
         見 tests/test_post_send_failures.py。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise OrderFailed("尚未登入")
 
         self._ensure_order_ready()
@@ -630,9 +680,11 @@ class CapitalBroker:
             # 就出現在這條串流上）。沒有序號就只能承認不知道，
             # 不能等 10 秒逾時再說——那 10 秒的訊息會是「仍未結束」，
             # 聽起來像市場沒成交，而真正的問題是我們認不出來。
+            # 訊息會原封不動地印在 Discord 的「原因」那一行，所以只講發生什麼事，
+            # 不下指示——要人做什麼由告警本身決定（「請人工確認帳戶實際部位」
+            # 在 2026-11-15 拿掉：和告警叫人「現在不要平」互相矛盾）。
             raise FillUnknown(
-                "委託已送出但未取得委託序號，無法辨識成交回報。"
-                "請人工確認帳戶實際部位。",
+                "委託已送出但未取得委託序號，無法辨識成交回報。",
                 order_seq="",
             )
         logger.info("委託已送出，序號 %s", seq)
@@ -669,7 +721,7 @@ class CapitalBroker:
             rows = self._reply_events.rows[since:]
             if not rows:
                 return
-            directory = self._replies_dir
+            directory = self._logs_dir
             os.makedirs(directory, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             path = os.path.join(directory, f"replies-{stamp}-{seq}.txt")
@@ -709,8 +761,7 @@ class CapitalBroker:
 
         if summary.filled_lots == 0:
             logger.warning("委託 %s 未成交（市價 IOC 當下沒有對手價）", seq)
-        return OrderResult(filled_lots=summary.filled_lots, order_seq=seq,
-                           position_type=summary.position_type)
+        return OrderResult(filled_lots=summary.filled_lots, order_seq=seq)
 
     def subscribe_quotes(self) -> None:
         """連上報價主機並訂閱三個商品，等三個商品都至少收到一次報價才回來。
@@ -723,7 +774,7 @@ class CapitalBroker:
         等不到三個都到齊**不算失敗**：開盤前有的商品可能就是還沒有更新，
         讀到 0 時取開盤價那一段會重試。失敗（連不上、訂閱被拒）一律 QuoteNotReady。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise QuoteNotReady("尚未登入")
         self._ensure_quote_connection()
         if self._subscribed:
@@ -751,7 +802,7 @@ class CapitalBroker:
         連線真的斷了的時候，繼續試是對的。代價是每次最多卡住連線逾時加訂閱等待
         （約 45 秒），所以最後一次可能超過界線幾十秒才放棄；過了界線不下單，沒有資金風險。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise QuoteNotReady("尚未登入")
         try:
             self._quote.SKQuoteLib_LeaveMonitor()
@@ -770,7 +821,7 @@ class CapitalBroker:
         未就緒或數值不合理時 raise QuoteNotReady——判定邏輯與假 broker 共用
         （`broker.build_open_prices`），所以兩者行為一致不靠自律。
         """
-        if self._center is None:
+        if not self._logged_in:
             raise QuoteNotReady("尚未登入")
 
         if not self._subscribed:

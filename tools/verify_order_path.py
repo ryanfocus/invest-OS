@@ -11,7 +11,7 @@
 
     1. 登入
     2. 連報價主機
-    3. 初始化下單元件
+    3. 初始化下單元件、讀憑證
     4. 連回報主機            <- 成交通知從這條線進來
     5. 查帳號
     6. 組委託單
@@ -30,8 +30,9 @@
 
 現在改成直接呼叫 `CapitalBroker` 的方法，驗證結果才轉移得過去。
 代價是失去逐步的成功／失敗訊息，改由例外訊息指出是哪一步（那些訊息本來
-就寫得夠清楚）。用私有方法是刻意的：這支工具的職責就是把正式程式的
-內部路徑走一遍。
+就寫得夠清楚）。下單準備走公開的 `prepare_order`（正式程式開盤前做的那一步）；
+連報價主機用的 `_ensure_quote_connection` 是私有方法，刻意的：正式流程的訂閱會
+連帶訂三個商品，這裡只需要驗連線。
 
 ## 安全性
 
@@ -234,10 +235,10 @@ def walk_production_path(broker, account_events, redact) -> bool:
         return False
     _ok("報價主機連線完成")
 
-    _head("3. 下單前置路徑（CapitalBroker._ensure_order_ready）")
-    _info("初始化下單元件 → 連回報主機 → 查帳號")
+    _head("3. 下單前置路徑（CapitalBroker.prepare_order，正式程式開盤前做的那一步）")
+    _info("初始化下單元件 → 讀憑證 → 連回報主機 → 查帳號")
     try:
-        broker._ensure_order_ready()
+        broker.prepare_order()
     except OrderFailed as exc:
         _fail(redact(str(exc)))
         _info("→ 訊息本身會指出是三步中的哪一步")
@@ -460,12 +461,9 @@ def main() -> int:
     if args.show_account:
         _warn("已關閉遮罩，這次的輸出請勿外流")
 
-    config = settings.load()
-    broker = CapitalBroker(
-        user_id, password,
-        environment=config.capital_environment,
-        account=env_account,
-    )
+    # 📌 這裡原本還讀設定檔、傳 `environment=` 給 CapitalBroker——那兩者 2026-09-03
+    #    （設定檔瘦身）拿掉之後這支就跑不起來了，直到 2026-11-30 才發現（它不在測試範圍內）。
+    broker = CapitalBroker(user_id, password, account=env_account)
     account_events = _AccountEvents()
 
     try:

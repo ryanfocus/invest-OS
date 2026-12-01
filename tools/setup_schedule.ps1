@@ -42,8 +42,8 @@ $Python = Join-Path $Root '.venv\Scripts\python.exe'
 $LogDir = Join-Path $Root 'logs'
 
 # 進場 08:44：開盤前把登入、商品清單、訂閱、下單準備做完（實測約 9 秒），
-#   程式自己等到 08:45:05 讀開盤價、試到 settings.yaml 的 entry_cutoff（08:50）
-#   （ADR-0006，2026-11-23 起；原本是 08:50 起跑）。
+#   程式自己等到 08:45:05 讀開盤價、08:46 送單、試到 settings.yaml 的 entry_cutoff（08:50）
+#   （ADR-0006、ADR-0007，2026-11-23 起；原本是 08:50 起跑）。
 #   ⚠️ 這個時間與 main.py 的時間表是一組的，不要只改一邊。
 # 出場 13:40（收盤 13:45 之前五分鐘的緩衝）。
 $Jobs = @(

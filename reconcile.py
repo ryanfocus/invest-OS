@@ -18,11 +18,17 @@
 **二、「沒東西可對」不是失敗。** 開機第一天、連假、上次沒跑、期交所還沒公布，
 都會走到「安靜跳過」。把它們當成不一致的話，每天都會收到一則假警，
 而假警收久了真的那則就會被忽略。
+
+**三、跳過的日子改天補對**（2026-11-30）。原本每天只對「今天之前最近的那一筆」，
+期交所剛好出錯的那天被跳過之後，隔天最近的那一筆就換成新的一天——10-13、10-20、
+10-21 就這樣從來沒對過。現在對完的日子記在觀測檔旁邊的 `reconciled.txt`，
+每天把最近 `_CATCH_UP_OBSERVATIONS` 筆觀測裡還沒對過的都對一次。
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 
 from observations import read_observations
@@ -42,6 +48,10 @@ _PRODUCTS = (("tx", "大台"), ("mtx", "小台"), ("tmf", "微台"))
 #    預先加上容忍值會把真正的錯誤一起放過。累積幾週再決定。
 _EPSILON = 1e-6
 
+# 每天最多回頭看幾筆觀測。上限是為了「檔案剛建立、或停了很久才回來」那天不會一次問幾十天
+# （每天三個請求，期交所出錯時一個請求可能卡 40 秒以上）。5 筆涵蓋一個連假加上幾次出錯。
+_CATCH_UP_OBSERVATIONS = 5
+
 
 @dataclass(frozen=True)
 class Mismatch:
@@ -54,16 +64,22 @@ class Mismatch:
 
 @dataclass(frozen=True)
 class ReconcileOutcome:
-    """對帳結果。**沒有 exit_code**——對帳不改變程式的結束狀態。
+    """這一次對帳的結果。**沒有 exit_code**——對帳不改變程式的結束狀態。
 
-    `checked_day` 為 `None` 代表沒對到（跳過），此時 `skipped` 說明原因。
-    跳過與「對完了、都一樣」是不同的事：前者什麼都沒驗，後者驗過了。
+    `checked_days` 是這一次對完的日子（由舊到新）；空的代表一天都沒對到，此時 `skipped`
+    說明原因。跳過與「對完了、都一樣」是不同的事：前者什麼都沒驗，後者驗過了。
+    `mismatches` 是這一次所有對不上的項目（每一天各自發過一則告警）。
     """
 
-    checked_day: int | None
+    checked_days: tuple = ()
     mismatches: tuple = ()
     notified: bool = False
     skipped: str = ""
+
+    @property
+    def checked_day(self) -> int | None:
+        """最後對完的那一天；一天都沒對到時為 `None`。"""
+        return self.checked_days[-1] if self.checked_days else None
 
 
 def compare_opens(observation, official: dict) -> tuple[Mismatch, ...]:
@@ -96,8 +112,11 @@ def run_reconciliation(
 ) -> ReconcileOutcome:
     """對一次帳。**這個函式永遠不拋例外。**
 
-    `today` 是 yyyymmdd。對的是 `today` **之前**最近的那一筆觀測——
-    今天的觀測早上進場時才寫進去，期交所還沒公布當日資料。
+    `today` 是 yyyymmdd。對的是 `today` **之前**、最近 `_CATCH_UP_OBSERVATIONS` 筆觀測裡
+    還沒對過的那些，由舊到新——今天的觀測早上進場時才寫進去，期交所還沒公布當日資料。
+
+    期交所出錯（拋例外）或官方資料看不懂，今天就停在那一天，下次再從那裡對；
+    查無資料（還沒公布）只跳過那一天。對完一天（一致或已發告警）就記進 `reconciled.txt`。
 
     `fetch_official` 傳進來而不是直接呼叫 `taifex`：那是網路 I/O，
     測試要能餵它壞東西（缺商品、拋例外、回 None）而不需要真的連線。
@@ -107,7 +126,7 @@ def run_reconciliation(
     except Exception as exc:  # noqa: BLE001
         # 檔案層級的問題（權限、磁碟）。行層級的問題不走這裡，見下面的 `damaged`。
         logger.error("對帳略過：觀測檔讀不到：%s", exc)
-        return ReconcileOutcome(checked_day=None, skipped=f"觀測檔讀不到：{exc}")
+        return ReconcileOutcome(skipped=f"觀測檔讀不到：{exc}")
 
     if damaged:
         # ⚠️ **這一則一定要發。** 壞掉的行只會影響它自己那一天，其餘照常運作——
@@ -117,50 +136,90 @@ def run_reconciliation(
         logger.error("觀測記錄有 %d 行讀不懂：%s", len(damaged), damaged)
         _notify(notify, discord_enabled, lambda: _damage_payload(path, damaged))
 
-    before = [r for r in records if r.trading_day < today]
-    observation = max(before, key=lambda r: r.trading_day) if before else None
-
-    if observation is None:
+    # 同一天有兩筆（重跑）時只對一次，用第一筆（數字不同的話觀測檔寫入時就會拒絕）。
+    by_day: dict = {}
+    for r in records:
+        if r.trading_day < today:
+            by_day.setdefault(r.trading_day, r)
+    if not by_day:
         logger.info("對帳略過：沒有 %s 之前的觀測記錄", today)
-        return ReconcileOutcome(checked_day=None, skipped="沒有可對帳的觀測記錄")
+        return ReconcileOutcome(skipped="沒有可對帳的觀測記錄")
 
+    done_path = reconciled_path(path)
+    done = _read_reconciled(done_path)
+    recent = sorted(by_day)[-_CATCH_UP_OBSERVATIONS:]
+    pending = [day for day in recent if day not in done]
+    if not pending:
+        logger.info("對帳：最近 %d 筆觀測都對過了", len(recent))
+        return ReconcileOutcome(skipped="最近的觀測都對過了")
+
+    checked, found, notified, skipped = [], [], False, ""
+    for day in pending:
+        observation = by_day[day]
+        try:
+            official = fetch_official(day)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("對帳略過：取官方資料失敗（%s）：%s——今天先停在 %s，下次再對",
+                           type(exc).__name__, exc, day)
+            skipped = f"取官方資料失敗：{exc}"
+            break
+
+        if not official:
+            # 期交所還沒公布那天的資料。**這不是不一致**，只是還沒到——下次再對。
+            logger.info("對帳略過：期交所查無 %s 的資料", day)
+            skipped = skipped or "期交所查無資料"
+            continue
+
+        try:
+            mismatches = compare_opens(observation, official)
+        except Exception as exc:  # noqa: BLE001
+            # 缺商品、值不是數字（期交所改格式）。比一半比不比更糟——
+            # 「兩個商品都對」看起來像沒事，其實根本沒驗完。格式壞了每一天都一樣，今天先停。
+            logger.warning("對帳略過：官方資料看不懂（%s）：%s", type(exc).__name__, exc)
+            skipped = f"官方資料看不懂：{exc}"
+            break
+
+        if mismatches:
+            for m in mismatches:
+                logger.error("對帳不一致：%s %s 我們=%s 期交所=%s",
+                             day, m.product, m.ours, m.official)
+            notified = _notify(notify, discord_enabled, lambda: _mismatch_payload(
+                day, mismatches)) or notified
+            found.extend(mismatches)
+        else:
+            logger.info("對帳一致：%s 大台=%s 小台=%s 微台=%s",
+                        day, observation.tx, observation.mtx, observation.tmf)
+        _mark_reconciled(done_path, day)
+        checked.append(day)
+
+    return ReconcileOutcome(checked_days=tuple(checked), mismatches=tuple(found),
+                            notified=notified, skipped=skipped)
+
+
+def reconciled_path(observations_path: str) -> str:
+    """記錄「哪幾天對過了」的檔案，放在觀測檔旁邊——兩者是一對：一個記看到什麼、一個記驗過哪些。"""
+    return os.path.join(os.path.dirname(os.path.abspath(observations_path)), "reconciled.txt")
+
+
+def _read_reconciled(path: str) -> set:
+    """讀不到就當作都沒對過——多對一次只是多問期交所幾次，不會出錯。"""
     try:
-        official = fetch_official(observation.trading_day)
+        with open(path, encoding="utf-8") as fh:
+            return {int(line) for line in fh if line.strip().isdigit()}
+    except FileNotFoundError:
+        return set()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("對帳略過：取官方資料失敗（%s）：%s", type(exc).__name__, exc)
-        return ReconcileOutcome(checked_day=None, skipped=f"取官方資料失敗：{exc}")
+        logger.error("讀不到已對帳日期（%s）：%s——最近幾天會再對一次", type(exc).__name__, exc)
+        return set()
 
-    if not official:
-        # 期交所還沒公布那天的資料。**這不是不一致**，只是還沒到。
-        logger.info("對帳略過：期交所查無 %s 的資料", observation.trading_day)
-        return ReconcileOutcome(checked_day=None, skipped="期交所查無資料")
 
+def _mark_reconciled(path: str, day: int) -> None:
+    """記下這天對過了。**寫不進去只記 log**——代價是下次再對一次（對不上的會再告警一次）。"""
     try:
-        mismatches = compare_opens(observation, official)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{day}\n")
     except Exception as exc:  # noqa: BLE001
-        # 缺商品、值不是數字（期交所改格式）。比一半比不比更糟——
-        # 「兩個商品都對」看起來像沒事，其實根本沒驗完。
-        logger.warning("對帳略過：官方資料看不懂（%s）：%s", type(exc).__name__, exc)
-        return ReconcileOutcome(checked_day=None, skipped=f"官方資料看不懂：{exc}")
-
-    if not mismatches:
-        logger.info("對帳一致：%s 大台=%s 小台=%s 微台=%s",
-                    observation.trading_day, observation.tx,
-                    observation.mtx, observation.tmf)
-        return ReconcileOutcome(checked_day=observation.trading_day)
-
-    for m in mismatches:
-        logger.error("對帳不一致：%s %s 我們=%s 期交所=%s",
-                     observation.trading_day, m.product, m.ours, m.official)
-
-    notified = _notify(notify, discord_enabled, lambda: _mismatch_payload(
-        observation.trading_day, mismatches))
-
-    return ReconcileOutcome(
-        checked_day=observation.trading_day,
-        mismatches=mismatches,
-        notified=notified,
-    )
+        logger.error("記不下 %s 已對帳（%s）：%s", day, type(exc).__name__, exc)
 
 
 def _notify(notify, enabled: bool, build) -> bool:

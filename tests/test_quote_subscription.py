@@ -48,7 +48,7 @@ class _StubQuote:
 
 def _broker(**stub_kw) -> CapitalBroker:
     b = CapitalBroker("U1234", "pw")
-    b._center = object()
+    b._logged_in = True
     b._quote_events = _QuoteEvents()
     b._quote = _StubQuote(b._quote_events, **stub_kw)
     b._message = lambda code: f"代碼 {code}"

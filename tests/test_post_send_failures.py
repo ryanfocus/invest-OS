@@ -92,7 +92,7 @@ class _StubReplyEvents:
 def _broker(*, order_code=0, on_wait=None, message="SEQ0000000001"):
     """組一個內部協作物件都被換掉、不碰 COM 的 CapitalBroker。"""
     broker = CapitalBroker("id", "pw", account="F9990001234567")
-    broker._center = object()          # 只用來過「尚未登入」那道檢查
+    broker._logged_in = True           # 只用來過「尚未登入」那道檢查
     broker._order_ready = True
     broker._order = _StubOrder(code=order_code, message=message)
     broker._sk = _StubSk()
@@ -199,9 +199,12 @@ def test_a_send_without_a_sequence_number_is_fill_unknown(message):
 
 
 def test_a_send_without_a_sequence_number_says_what_to_do():
-    """訊息要講「去確認帳戶」，不是講一個看起來像市場沒成交的逾時。"""
+    """訊息要講「沒有序號」，不是講一個看起來像市場沒成交的逾時。
+
+    要人做什麼不寫在這裡：這段文字會印在告警的「原因」那一行，
+    要人做什麼由告警本身決定（2026-11-15 起是「現在不要平，等 13:40」）。"""
     broker = _broker(message="")
-    with pytest.raises(FillUnknown, match="人工確認"):
+    with pytest.raises(FillUnknown, match="未取得委託序號"):
         broker.place_order(REQUEST)
 
 
@@ -332,7 +335,7 @@ class _StubOrderWithCert(_StubOrder):
 
 def _cert_broker(cert_code=0):
     broker = CapitalBroker("U1234", "pw", account="F9990001234567")
-    broker._center = object()
+    broker._logged_in = True
     broker._order = _StubOrderWithCert(cert_code)
     broker._reply = type("R", (), {"SKReplyLib_ConnectByID": lambda self, uid: 0})()
     broker._reply_events = type("E", (), {"connected": True, "connect_error": ""})()
@@ -449,7 +452,7 @@ def _saving_broker(tmp_path, *, rows=(), message="SEQ0000000001"):
     """
     broker = _broker(message=message)
     broker._reply_events = _RecordingReplies()
-    broker._replies_dir = str(tmp_path)
+    broker._logs_dir = str(tmp_path)
 
     def pump(predicate, timeout):
         broker._reply_events.rows.extend(rows)
@@ -524,7 +527,7 @@ def test_a_failed_save_does_not_mask_the_real_exception(tmp_path):
     真正該處理的問題被蓋掉，而且蓋得無聲無息。
     """
     broker = _saving_broker(tmp_path, rows=[_reply_row(seq="OTHERSEQ")])
-    broker._replies_dir = str(tmp_path / "blocked" / "deeper")
+    broker._logs_dir = str(tmp_path / "blocked" / "deeper")
     (tmp_path / "blocked").write_text("我是檔案不是目錄", encoding="utf-8")
     with pytest.raises(FillUnknown):        # 不是 OSError／NotADirectoryError
         broker.place_order(REQUEST)
@@ -534,6 +537,6 @@ def test_a_failed_save_does_not_turn_a_good_order_into_a_failure(tmp_path):
     """委託成交了就是成交了。存檔失敗只是少一份參考資料，
     不該讓一筆成功的下單變成錯誤——那會讓 13:40 去平一個記錄不存在的部位。"""
     broker = _saving_broker(tmp_path, rows=[_reply_row()])
-    broker._replies_dir = str(tmp_path / "blocked" / "deeper")
+    broker._logs_dir = str(tmp_path / "blocked" / "deeper")
     (tmp_path / "blocked").write_text("我是檔案不是目錄", encoding="utf-8")
     broker.place_order(REQUEST)     # 不該拋

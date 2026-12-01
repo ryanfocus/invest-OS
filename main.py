@@ -2,7 +2,7 @@
 
 依 ADR-0001，本程式由排程各叫醒一次、跑完就結束，不是常駐服務。
 
-    python main.py entry    08:44 起跑，開盤前準備好，08:45:05 讀開盤價後立刻進場（ADR-0006）
+    python main.py entry    08:44 起跑，開盤前準備好，08:45:05 讀開盤價、發訊號，08:46 送單（ADR-0006、0007）
     python main.py exit     13:40 出場（結算日 13:30）
 
 兩班是**獨立的執行**，中間靠狀態檔溝通。早上那班異常結束時，
@@ -39,7 +39,7 @@ from broker import (
     to_yyyymmdd,
 )
 from calendar_tw import is_trading_day
-from housekeeping import LOGS_PATH, purge_old_logs
+from housekeeping import purge_logs
 from observations import (
     OBSERVATIONS_PATH,
     Observation,
@@ -62,11 +62,13 @@ from state import (
     write_position,
 )
 from notifiers.discord import (
+    build_entry_resolved_payload,
     build_exit_blocked_payload,
-    build_exit_did_not_offset_payload,
     build_exit_failed_payload,
     build_exit_state_broken_payload,
+    build_exit_switched_off_payload,
     build_exit_unknown_payload,
+    build_entry_state_broken_payload,
     build_entry_too_late_payload,
     build_stale_position_payload,
     build_fill_unknown_payload,
@@ -128,9 +130,10 @@ def _notify_if_enabled(config: Config, notify, payload) -> bool:
 # 進場的時間表（2026-11-23 實測後定案，理由見 ADR-0006）
 #
 #   08:44      排程叫醒 → 登入、查商品清單、訂閱報價、準備下單（實測約 9 秒）
-#   08:45:05   第一次讀開盤價 → 拿齊就算訊號、發報、下單
+#   08:45:05   第一次讀開盤價 → 拿齊就算訊號、發報、寫觀測
 #   ～08:46    沒拿齊就每 1 秒重讀
-#   08:46      還沒拿齊 → 重新連報價主機一次，之後每 10 秒重讀
+#   08:46      送單（2026-11-30 起，ADR-0007；之後才拿齊就拿到就送）
+#              還沒拿齊 → 重新連報價主機一次，之後每 10 秒重讀
 #   界線       設定檔的 `order.entry_cutoff`（08:50）：拿不到開盤價就放棄，
 #              過了它也不下單——**同一個時間管兩件事**（使用者 2026-11-23 決定合併）
 #
@@ -138,6 +141,9 @@ def _notify_if_enabled(config: Config, notify, payload) -> bool:
 # 每秒重讀沒有負擔：讀的是訂閱後推進本機元件的資料，不會打到群益的伺服器。
 # ─────────────────────────────────────────────────────────────
 FIRST_READ_AT = clock(8, 45, 5)
+# 送單時刻（2026-11-25 使用者決定，ADR-0007）。讀價與發訊號照舊在 08:45:05，
+# 單等到這一刻才送；08:46 之後才拿到開盤價就不等，拿到就送。
+ORDER_AT = clock(8, 46)
 FAST_RETRY_SECONDS = 1
 # 從第一次讀算起 55 秒——08:45:05 開始讀的話就是到 08:46:00
 FAST_RETRY_WINDOW_SECONDS = 55
@@ -219,6 +225,14 @@ def _reconnect_quotes(broker) -> None:
         logger.warning("重新連線報價主機失敗：%s（照樣繼續重試）", exc)
 
 
+def _sleep_until(clk, today: date, at: clock, what: str) -> None:
+    """睡到今天的 `at` 再 `what`；已經過了（補跑、前一步拖慢）就不睡。"""
+    wait = (datetime.combine(today, at) - clk.now()).total_seconds()
+    if wait > 0:
+        logger.info("等到 %s %s", at.strftime("%H:%M:%S"), what)
+        clk.sleep(wait)
+
+
 def _fetch_open_prices(broker, clk, today: date, cutoff: clock | None,
                        trading_day: int) -> OpenPrices:
     """等到 08:45:05 讀開盤價，沒拿齊就照時間表重試到 `cutoff`（設定的 `entry_cutoff`）。
@@ -234,11 +248,7 @@ def _fetch_open_prices(broker, clk, today: date, cutoff: clock | None,
     - 重連只由這裡主動做一次。重連失敗時，之後每一次讀價 broker 都會自己再試著連
       （見 `CapitalBroker.reconnect_quotes`）——連線真的斷了，繼續試是對的。
     """
-    first_read = datetime.combine(today, FIRST_READ_AT)
-    wait = (first_read - clk.now()).total_seconds()
-    if wait > 0:
-        logger.info("等到 %s 讀開盤價", FIRST_READ_AT.strftime("%H:%M:%S"))
-        clk.sleep(wait)
+    _sleep_until(clk, today, FIRST_READ_AT, "讀開盤價")
 
     read_start = clk.now()
     fast_until = read_start + timedelta(seconds=FAST_RETRY_WINDOW_SECONDS)
@@ -266,29 +276,19 @@ _SIDE_BY_SIGNAL = {strategy.LONG: BUY, strategy.SHORT: SELL}
 
 
 def _place_entry_order(
-    config: Config, broker, signal: str, contracts: dict, today: date, state_path: str
-):
-    """依訊號送出進場委託，成交後寫入狀態檔。
+    config: Config, broker, side: str, contracts: dict, today: date, state_path: str
+) -> OrderResult:
+    """送出 `side` 方向的進場委託，成交後寫入狀態檔。
 
     ⚠️ **這是整個系統唯一會動到錢的地方。**
 
-    兩道關卡在這裡：自動下單開關關閉、訊號是不動作。
-
-    另外三道在呼叫端：**今天已經進過場**、**狀態檔讀不懂**（都在 `run_entry`
-    的更前面——依 SPEC 的進場流程，重複執行保護是第 2 步，排在登入與發報之前；
-    放到這裡才檢查的話，重跑會再發一則一模一樣的 Discord），以及
-    **這一班太晚了**（在 `_run_strategy` 呼叫這裡的前一行，位置刻意排在
-    發報與觀測之後，那兩件事不該因為晚了而消失）。
+    要不要送，全部在呼叫端決定好才走到這裡：**今天已經進過場**、**狀態檔讀不懂**
+    （都在 `run_entry` 的更前面——依 SPEC 的進場流程，重複執行保護是第 2 步，排在登入
+    與發報之前；放到這裡才檢查的話，重跑會再發一則一模一樣的 Discord）、**開關關著或
+    訊號不動作**（`_run_strategy` 算一次 `side`，2026-11-30 起不再在這裡重問），以及
+    **這一班太晚了**（呼叫這裡的前一段，位置刻意排在發報與觀測之後，那兩件事不該因為
+    晚了而消失）。
     """
-    if not config.auto_order_enabled:
-        logger.info("自動下單已關閉，只發訊號")
-        return None
-
-    side = _SIDE_BY_SIGNAL.get(signal)
-    if side is None:
-        logger.info("訊號為不動作，不送出委託")
-        return None
-
     contract = contracts[config.order_product]
     if contract.has_expired(today):
         # 下單代碼是「商品代號＋月份兩碼」的形式，群益在該月過期時會自動改送
@@ -339,13 +339,9 @@ def _place_entry_order(
         # 記錄寫好了，現在才問（ticket 09）。推播與查詢走不同元件、不同連線、
         # 不同通訊方式，失效原因幾乎不重疊——推播沒來最可能的解釋是
         # 「推播管線壞了」，而那正是查詢救得起來的情況。
-        lots = broker.query_filled_lots(
-            order_seq=exc.order_seq,
-            trading_day=to_yyyymmdd(today),
-            requested_lots=request.lots,
-        )
+        lots = _look_up_fill(broker, exc, requested_lots=request.lots,
+                             trading_day=to_yyyymmdd(today))
         if lots is not None:
-            logger.info("成交查詢補上了答案：%d 口", lots)
             if lots == 0:
                 # **確定沒成交**——與「查不到」是完全不同的答案。
                 # 清掉剛才那筆記錄：下午沒有東西要平，留著它會去平一個
@@ -384,8 +380,6 @@ def _place_entry_order(
             # 現在寫下來，13:40 就不必再連一次報價主機去查商品清單。
             last_trading_day=contract.last_trading_day,
             order_seq=result.order_seq,
-            # 下午出場後要拿它跟出場那筆比對，見 `state.PositionRecord`
-            entry_position_type=result.position_type,
         ),
         path=state_path,
     )
@@ -429,6 +423,40 @@ def _resolve_uncertain(broker, record) -> int | None:
     except Exception as exc:  # noqa: BLE001
         logger.error("出場前的成交查詢失敗（%s）：%s", type(exc).__name__, exc)
         return None
+
+
+def _look_up_fill(broker, exc: FillUnknown, *, requested_lots: int,
+                  trading_day: int) -> int | None:
+    """收不到成交回報時，用那筆委託**自己的序號**問券商主機成交了幾口（ticket 09）。
+
+    進場那筆（`_place_entry_order`）與出場那筆（`run_exit`，2026-11-30 起）共用。
+    回 `None` 代表還是不知道——呼叫端照舊當成「不確定」，**絕不可以當成 0**。
+
+    ⚠️ 查到的數字比推播已經看到的成交還少，就是兩邊打架——當成不知道，不挑一個信。
+       （2026-11-30 起；在那之前進場那筆會照單全收：推播看到 1 口、查詢說 0 口，
+       就清掉狀態檔，那 1 口沒人管地進夜盤。）
+
+    **不拋例外**：真的 broker 保證不拋，但這裡是失敗路徑上的補救，自己再炸一次的話
+    「不確定」的一天會變成整班以 traceback 結束、一則告警都發不出去。
+    """
+    if not exc.order_seq:
+        return None             # 送出去但沒拿到序號：沒得查
+    try:
+        filled = broker.query_filled_lots(
+            order_seq=exc.order_seq, trading_day=trading_day, requested_lots=requested_lots,
+        )
+    except Exception as err:  # noqa: BLE001
+        logger.error("成交查詢失敗（%s）：%s", type(err).__name__, err)
+        return None
+    if filled is None:
+        return None
+    if filled < exc.known_filled:
+        logger.error("成交查詢說委託 %s 成交 %d 口，但推播已看到 %d 口——兩邊不一致，當成不知道",
+                     exc.order_seq, filled, exc.known_filled)
+        return None
+    logger.info("成交查詢補上了答案：委託 %s 成交 %d 口（委託 %d 口）",
+                exc.order_seq, filled, requested_lots)
+    return filled
 
 
 def _record_observation(result, opens, contracts, today: date, path: str, send) -> None:
@@ -519,23 +547,24 @@ def run_entry(
             path=observations_path,
             discord_enabled=config.discord_enabled,
         )
-        if result.checked_day is None:
+        days = "、".join(str(d) for d in result.checked_days)
+        if not result.checked_days:
             logger.info("對帳略過：%s", result.skipped)
         elif result.mismatches:
-            logger.error("對帳：%s 有 %d 項不一致", result.checked_day, len(result.mismatches))
+            logger.error("對帳：%s 共 %d 項不一致", days, len(result.mismatches))
         else:
-            logger.info("對帳：%s 一致", result.checked_day)
+            logger.info("對帳：%s 一致", days)
 
         # 最後的最後：清掉超過保留期限的日誌。
         #
         # 放在這裡而不是另開一個排程，是為了少一個「換電腦時會忘記重建」的東西
         # （2026-08-21 與使用者確認）。位置與對帳一樣在所有事情之後，
-        # 而且 `purge_old_logs` 保證不拋例外——清理不值得讓一天原本成功的
+        # 而且 `purge_logs` 保證不拋例外——清理不值得讓一天原本成功的
         # 執行以 traceback 收場。
-        # ⚠️ 路徑在**這裡**才解析，不放在參數預設值。預設值是 `def` 執行的
-        #    那一刻就綁死的，之後任何人都改不動它——包含測試。那正是
+        # ⚠️ 路徑由 `housekeeping` 在**呼叫時**才解析，不放在參數預設值、也不在這裡另存一份。
+        #    預設值是 `def` 執行的那一刻就綁死的，之後任何人都改不動它——包含測試。那正是
         #    2026-08-23 發現「跑 pytest 會對正式的 logs/ 執行刪除」的原因。
-        purge_old_logs(logs_path if logs_path is not None else LOGS_PATH)
+        purge_logs(logs_path)
 
     return outcome
 
@@ -553,7 +582,7 @@ def _run_strategy(
     observations_path: str,
 ) -> EntryOutcome:
     """進場流程：登入 → 查商品清單 → 訂閱報價、準備下單（都在開盤前）
-    → 08:45:05 取開盤價（含重試）→ 算訊號 → 發報 → 寫觀測 → 下單。
+    → 08:45:05 取開盤價（含重試）→ 算訊號 → 發報 → 寫觀測 → 等到 08:46 → 下單。
 
     `notify` 是一個吃 payload、回傳是否成功的可呼叫物件。
 
@@ -625,7 +654,8 @@ def _run_strategy(
 
     if (existing is not None
             and existing.trading_day != to_yyyymmdd(today)
-            and not existing.exited):
+            and not existing.exited
+            and not existing.handed_over):
         # **前一個交易日的部位沒有收掉。只提醒，不擋交易。**
         #
         # 為什麼需要：2026-08-24 進場倉別改成「自動」之後，今天的反向委託
@@ -642,13 +672,23 @@ def _run_strategy(
         #    就再也不會看那類訊息了。
         logger.warning("狀態檔裡有 %s 未出場的記錄（%s %s），發出提醒",
                        existing.trading_day, existing.side, existing.order_code)
-        _send(build_stale_position_payload(existing, today))
+        # ⚠️ **只提醒一次。** 這則寫明「買進／賣出 幾口」，而記錄要等 OS 下次成交才會
+        #    被覆蓋——不記下來的話，沒成交的日子每天早上都會再叫人平一次，
+        #    照做兩次就是反向新倉（2026-11-15 安全審查）。送到了才記。
+        if _send(build_stale_position_payload(existing, today)):
+            try:
+                write_position(replace(existing, handed_over=True), path=state_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("記不下「已交給使用者手動平」（%s）：%s——明天早上會再提醒一次",
+                             type(exc).__name__, exc)
 
     if existing is not None and existing.trading_day == to_yyyymmdd(today):
         logger.info("今日已有部位記錄（%s %s %s 口，狀態 %s），不重複進場",
                     existing.product, existing.side, existing.lots, existing.status)
 
-        if existing.uncertain_entry:
+        # `not existing.exited`：13:40 已經交給使用者（或結算日已由交易所了結）的記錄，
+        # 重跑早班不可以再叫人「現在不要平，等 13:40」——那會蓋過 13:40 那則的指示。
+        if existing.uncertain_entry and not existing.exited and not existing.handed_over:
             # ⚠️ **不確定的時候不可以靜默。** 人會再跑一次，多半正是因為想知道
             #    現在怎麼了；這時什麼都不說，看起來就像「已經沒事了」，
             #    但帳上可能還有一個沒人管的部位。
@@ -663,7 +703,8 @@ def _run_strategy(
             #    「帳上可能有一個沒人管的部位」那一種——宣稱通知了但其實沒有，
             #    等於在結果裡埋一個假的安心。
             #    這條規則 `_order_failed` 的 docstring 早就寫下了，這裡漏了。
-            notified = _send(build_fill_unknown_payload(existing, reason, today))
+            notified = _send(build_fill_unknown_payload(
+                existing, reason, today, late=now >= _EXIT_TIME))
             return EntryOutcome(
                 signal=None, opens=None, notified=notified, exit_code=1, failure=reason
             )
@@ -761,10 +802,34 @@ def _run_strategy(
         contracts=contracts, is_settlement_day=settlement,
     )
 
+    # **今天會不會送單，在這裡決定一次**（2026-11-30）。後面的等待、時間關卡、送單都照它走。
+    # 原本開關與方向在四個地方各問一次，於是本來就不會下單的日子也發過「下單失敗」
+    # （狀態檔讀不懂）與「這班太晚了」（補跑＋不動作）。
+    side = _SIDE_BY_SIGNAL.get(result.signal) if config.auto_order_enabled else None
+
     if state_error:
         # 讀不懂就不知道帳上有沒有部位，這時候下單可能變成加倉或反向新倉。
-        # 不確定的時候什麼都不做，比猜一個好。
-        return failed(f"狀態檔異常，未下單：{state_error}")
+        # 不確定的時候什麼都不做，比猜一個好。本來就不會下單的日子也要講：
+        # 壞掉的檔案可能藏著前一天沒平的部位，而上面的「沒有收掉」提醒因此發不出來。
+        reason = f"狀態檔異常，未下單：{state_error}"
+        logger.error("%s", reason)
+        _send(build_entry_state_broken_payload(state_error, today, would_order=side is not None))
+        return EntryOutcome(
+            signal=result.signal, opens=opens, notified=notified, exit_code=1,
+            failure=reason, contracts=contracts, is_settlement_day=settlement,
+        )
+
+    if side is None:
+        logger.info("自動下單已關閉，只發訊號" if not config.auto_order_enabled
+                    else "訊號為不動作，不送出委託")
+        return EntryOutcome(
+            signal=result.signal, opens=opens, notified=notified, exit_code=0,
+            contracts=contracts, is_settlement_day=settlement,
+        )
+
+    # 等到送單時刻（ADR-0007）。訊號與觀測已經在上面做完——等的只有送單。
+    # 位置在時間關卡**之前**：界線比的是真正要送單的那一刻。
+    _sleep_until(clk, today, ORDER_AT, "送單")
 
     # ⚠️ **時間關卡。** 排程設了「錯過就補跑」，而這個程式沒有時鐘——
     #    停電或 Windows 強制更新重開之後，這一班會在電腦回來的那一刻觸發，
@@ -777,8 +842,8 @@ def _run_strategy(
     #    位置是刻意的：**在下單之前，在發報與觀測之後**。訊號是主要產出，
     #    而觀測記錄是既成事實（開盤價確實長那樣），兩者都不該因為晚了而消失。
     #
-    #    只在開關開著時才擋。關著的時候本來就不會送單，這時候再發一則
-    #    「太晚了沒下單」只是噪音——它描述的是一件不會發生的事。
+    #    只擋真的要送的單（開關開著、訊號有方向；上面不會送單的日子已經返回）。
+    #    本來就不會送單的日子再發一則「太晚了沒下單」只是噪音——它描述的是一件不會發生的事。
     #    `entry_cutoff is None` 代表使用者刻意關掉了這道關卡（設定裡寫 `none`）。
     #    關掉的後果寫在設定檔裡；這裡照他的話做，不再自己加保險。
     #
@@ -787,15 +852,14 @@ def _run_strategy(
     #
     #    這個界線同時也是取開盤價的放棄時刻（`_give_up_time`）——一個時間管兩件事，
     #    設定檔裡只有一個數字要改（2026-11-23 與使用者決定合併）。
-    decided_at = clk.now().time()
-    if (config.auto_order_enabled and config.entry_cutoff is not None
-            and decided_at > config.entry_cutoff):
+    sending_at = clk.now().time()
+    if config.entry_cutoff is not None and sending_at > config.entry_cutoff:
         # 時刻寫到秒：界線就在重試的盡頭，「08:50 才要下單，已過 08:50」會讓人看不懂
-        reason = (f"這班在 {decided_at.strftime('%H:%M:%S')} 才要下單，"
+        reason = (f"這班在 {sending_at.strftime('%H:%M:%S')} 才要下單，"
                   f"已過 {config.entry_cutoff.strftime('%H:%M')} 的界線，未下單")
         logger.error("%s", reason)
         _send(build_entry_too_late_payload(
-            result.signal, decided_at, config.entry_cutoff, today))
+            result.signal, sending_at, config.entry_cutoff, today))
         return EntryOutcome(
             signal=result.signal, opens=opens, notified=notified, exit_code=1,
             failure=reason, contracts=contracts, is_settlement_day=settlement,
@@ -803,7 +867,7 @@ def _run_strategy(
 
     try:
         order = _place_entry_order(
-            config, broker, result.signal, contracts,
+            config, broker, side, contracts,
             today=today, state_path=state_path,
         )
     except FillUnknown as exc:
@@ -824,8 +888,8 @@ def _run_strategy(
         # 少了這一條，例外會逃出去而使用者只看到訊號、以為單下好了。
         return failed(f"下單時發生非預期錯誤（{type(exc).__name__}）：{exc}")
 
-    if order is not None and order.filled_lots <= 0:
-        # **送出了但 0 口成交。** 帳上沒有部位，下午那班也不會動作——
+    if order.filled_lots <= 0:
+        # **送出了但 0 口成交。** OS 今天沒有部位，下午那班也不會動作——
         # 而使用者手上只有早上那則訊號，自然以為已經進場。原本這裡只記一行 log
         # 並以 0 結束（2026-11-23 檢視時發現），現在一定要講出來。
         reason = "委託送出了但 0 口成交，今天沒有部位"
@@ -840,6 +904,11 @@ def _run_strategy(
         signal=result.signal, opens=opens, notified=notified, exit_code=0,
         contracts=contracts, is_settlement_day=settlement,
     )
+
+
+# 出場那班的排程時刻（`tools/setup_schedule.ps1`）。早班重跑時拿來判斷「13:40 會先查」
+# 這句話還對不對——過了這個時刻，那一班可能已經跑過、也可能沒跑（電腦沒開）。
+_EXIT_TIME = clock(13, 40)
 
 
 @dataclass(frozen=True)
@@ -890,7 +959,7 @@ def run_exit(
     """
 
     def _finish(payload=None, *, remaining, exited=False,
-                failure=None, skipped=False) -> ExitOutcome:
+                failure=None, skipped=False, note=None) -> ExitOutcome:
         """**出場那班唯一的出口。**
 
         它代表一條規則：**有東西要講 ⟺ 非零結束碼**。
@@ -903,12 +972,17 @@ def run_exit(
         但 `exit_code` 仍然是 1——那一天仍然有事情不對勁，
         只是使用者沒被通知到。寫成「notified ⟺ exit_code」的話，
         關掉 Discord 會讓所有異常的一天看起來都正常。
+
+        `note` 是唯一的例外：**講了，但不算有事**。只有一種——早上那筆「收不到成交
+        回報」，13:40 查到了答案並照常了結（2026-11-15）。早上那則叫人「現在不要平，
+        13:40 會先查」，不回一句的話，13:40 的沉默分不出「平好了」與「出場沒跑」。
         """
+        message = payload if payload is not None else note
         return ExitOutcome(
             exited=exited,
             remaining=remaining,
-            notified=(_notify_if_enabled(config, notify, payload)
-                      if payload is not None else False),
+            notified=(_notify_if_enabled(config, notify, message)
+                      if message is not None else False),
             exit_code=0 if payload is None else 1,
             failure=failure,
             skipped=skipped,
@@ -917,6 +991,24 @@ def run_exit(
     def _quiet() -> ExitOutcome:
         """今天沒有事情要做，也沒有事情要講。"""
         return _finish(remaining=0, skipped=True)
+
+    def _hand_over(payload, record, *, remaining, failure) -> ExitOutcome:
+        """發出一則要使用者手動平倉的告警，**送到了**就把這些口數記成交給他（`handed_over`）。
+
+        記下來之後，重跑出場不再送單、也不再叫他平一次，隔天早上也不再提醒——
+        他照第一則平過，再平一次就是反向新倉（SPEC 使用者故事 46）。
+        沒送到就不記：他不知道這件事，重跑或隔天早上的提醒還要能接手。
+
+        寫檔失敗不往外拋：告警已經送出去了，那才是這一班最重要的事。
+        """
+        outcome = _finish(payload, remaining=remaining, failure=failure)
+        if outcome.notified:
+            try:
+                write_position(replace(record, handed_over=True), path=state_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("記不下「已交給使用者手動平」（%s）：%s——重跑出場可能再送一次單",
+                             type(exc).__name__, exc)
+        return outcome
 
     if not is_trading_day(today):
         logger.info("%s 非交易日，靜默結束", today)
@@ -934,6 +1026,9 @@ def run_exit(
 
     if record is None or record.trading_day != to_yyyymmdd(today):
         logger.info("沒有今日的部位記錄，不做任何事")
+        return _quiet()
+    if record.handed_over:
+        logger.info("今日部位已交給使用者手動平（告警已送出），不送單、不再告警")
         return _quiet()
     if record.exited:
         logger.info("今日部位已出場，不重複送單")
@@ -984,9 +1079,12 @@ def run_exit(
         # 可能已經成交的單，絕不可以自動再送一次。
         reason = "出場委託的成交狀況不確定，未重複送單"
         logger.error("%s", reason)
-        return _finish(build_exit_unknown_payload(record, reason, today),
-                       remaining=None, failure=reason)
+        # 走到這裡代表告警上一次沒送到（送到了就記成交給使用者，在上面就回去了）。
+        return _hand_over(build_exit_unknown_payload(record, reason, today,
+                                                     exit_seq=record.order_seq),
+                          record, remaining=None, failure=reason)
 
+    resolved = False     # 早上那筆不確定，這一班查到了答案（照常了結後要回一句）
     if record.is_uncertain:
         # 走到這裡代表不確定的是**進場**那一筆（`uncertain_entry`）。
         # 舉手投降之前先問一次（ticket 09）——早上推播沒到不代表現在也查不到，
@@ -1003,8 +1101,9 @@ def run_exit(
             # 查詢也答不出來 → 走 ticket 05 定的契約：不知道持有幾口就不准下單。
             reason = "不確定持有幾口，未自動出場"
             logger.error("%s", reason)
-            return _finish(build_exit_blocked_payload(record, today),
-                           remaining=None, failure=reason)
+            return _hand_over(build_exit_blocked_payload(
+                                  record, today, looked_up=config.auto_order_enabled),
+                              record, remaining=None, failure=reason)
         if lots == 0:
             # **確定早上沒成交**——沒有部位，今天什麼都不用做，也不必打擾人。
             # 與「查不到」是完全不同的答案。
@@ -1014,10 +1113,12 @@ def run_exit(
             # 留著它等於讓檔案說謊：它說「不知道」，但我們已經知道了。
             logger.info("成交查詢確認早上未成交，今日無部位")
             clear_position(path=state_path)
-            return _quiet()
+            return _finish(remaining=0, skipped=True,
+                           note=build_entry_resolved_payload(record, 0, today))
         logger.info("成交查詢補上了答案：早上成交 %d 口，照常出場", lots)
         record = replace(record, lots=lots, status=CONFIRMED, uncertain_stage="")
         write_position(record, path=state_path)
+        resolved = True
 
     if not config.auto_order_enabled:
         # 開關關著時進場不會寫記錄，所以「有記錄 + 開關關著」代表有人中途關掉了。
@@ -1025,8 +1126,9 @@ def run_exit(
         # 靜默結束等於讓部位過夜而沒有人知道。
         reason = "自動下單已關閉，但帳上仍有今日部位記錄，未自動出場"
         logger.error("%s", reason)
-        return _finish(build_exit_blocked_payload(record, today),
-                       remaining=record.lots, failure=reason)
+        # 走到這裡的記錄一定是已確認的（不確定的在上面就回去了），口數是知道的。
+        return _hand_over(build_exit_switched_off_payload(record, today),
+                          record, remaining=record.lots, failure=reason)
 
     request = OrderRequest(
         product=record.product,
@@ -1039,14 +1141,14 @@ def run_exit(
     attempts = EXIT_RETRY_ATTEMPTS
 
     # 登入放在重試迴圈**外面**：重試的是委託，不是身分驗證。
-    # 而且真正的 login() 會重新驗證憑證並等聲明書，每次重試都做一遍很浪費。
+    # 早上不確定、剛查過成交的話這裡已經登入過，`login()` 會直接回來（2026-11-30 以前會失敗）。
     try:
         broker.login()
     except Exception as exc:  # noqa: BLE001
         reason = f"出場登入失敗：{exc}"
         logger.error("%s", reason)
-        return _finish(build_exit_failed_payload(record, str(exc), today),
-                       remaining=record.lots, failure=reason)
+        return _hand_over(build_exit_failed_payload(record, str(exc), today),
+                          record, remaining=record.lots, failure=reason)
 
     result, last_error = None, None
     for attempt in range(1, attempts + 1):
@@ -1062,16 +1164,29 @@ def run_exit(
             logger.error("%s", reason)
             # 不知道平掉沒有 → 記成「不確定」。維持 CONFIRMED 的話，記錄上會是
             # 「有 N 口、還沒出場」，那是一個看起來很確定的錯誤。
-            write_position(
-                replace(record, lots=None, status=UNCERTAIN,
+            uncertain = replace(record, lots=None, status=UNCERTAIN,
                         # **標明不確定的是出場那一筆。** 少了它，重跑時會被當成
                         # 進場的不確定去查詢與復原，然後再送一次反向委託。
                         uncertain_stage=UNCERTAIN_EXIT,
-                        order_seq=exc.order_seq or record.order_seq),
-                path=state_path,
-            )
-            return _finish(build_exit_unknown_payload(record, str(exc), today),
-                           remaining=None, failure=reason)
+                        # **只記出場單自己的序號，沒有就留空。** 原本沒有時會留著
+                        # 早上進場單的序號（`or record.order_seq`）——重跑時的告警就
+                        # 叫人拿進場單去查「委託減成交」，進場單全部成交，算出 0 口要補，
+                        # 部位就這樣過夜（2026-11-15 拿掉）。
+                        order_seq=exc.order_seq)
+            write_position(uncertain, path=state_path)
+            # 記錄寫好了，現在才問（與進場同一個順序，見 `_place_entry_order`）：
+            # 查詢中途出事的話，留下的是「出場不確定」，重跑不會再送單。
+            filled = _look_up_fill(broker, exc, requested_lots=request.lots,
+                                   trading_day=to_yyyymmdd(today))
+            if filled is not None:
+                # 查到了 → 照「送單有回報」的路走：全平就了結，只平一部分就交給人。
+                # **不會再送單**——迴圈到這裡就結束。
+                result = OrderResult(filled_lots=filled, order_seq=exc.order_seq)
+                break
+            return _hand_over(build_exit_unknown_payload(record, str(exc), today,
+                                                         exit_seq=exc.order_seq,
+                                                         known_filled=exc.known_filled),
+                              uncertain, remaining=None, failure=reason)
         except OrderFailed as exc:
             # 確定沒送出去 → 重試是安全的，而且應該做。
             last_error = exc
@@ -1085,58 +1200,33 @@ def run_exit(
 
     if result is None:
         reason = f"出場委託送出失敗：{last_error}"
-        return _finish(build_exit_failed_payload(record, str(last_error), today),
-                       remaining=record.lots, failure=reason)
+        return _hand_over(build_exit_failed_payload(record, str(last_error), today),
+                          record, remaining=record.lots, failure=reason)
 
     remaining = record.lots - result.filled_lots
     if remaining > 0:
         # 部分成交**不算出場成功**。狀態檔記下還剩幾口，隔日對帳才看得到真相。
         reason = f"出場只成交 {result.filled_lots} 口，還剩 {remaining} 口"
         logger.error("%s", reason)
-        write_position(replace(record, lots=remaining), path=state_path)
-        return _finish(build_partial_exit_payload(record, remaining, today),
-                       remaining=remaining, failure=reason)
+        left = replace(record, lots=remaining)
+        write_position(left, path=state_path)
+        return _hand_over(build_partial_exit_payload(record, remaining, today),
+                          left, remaining=remaining, failure=reason)
 
     logger.info("出場完成，平掉 %d 口", result.filled_lots)
     write_position(replace(record, exited=True, close_reason=BY_EXIT), path=state_path)
 
-    # **進場與出場的倉別必然相反——但只在一筆單純開或純平時。** 早上開了就下午平；早上平掉使用者的部位
-    # （跨越零）就下午開一口還回去。一樣代表下午那筆**碰不到早上那口**——
-    # 最常見的成因是它在盤中被手動平掉了，於是這筆反向委託開出一個新部位。
-    #
-    # ⚠️ 這是**偵測不是預防**：單已經送出去了。能做的只有讓人當天下午就知道，
-    #    而不是隔天早上才發現帳上多一口。
-    #
-    # ⚠️ 空字串是「不知道」（舊的狀態檔、看不懂的編碼），**跳過檢查**。
-    #    拿「不知道」去比對只會得到假警報，而假警報會讓人學會忽略這則訊息。
-    #
-    # 狀態檔照實記成已出場：那筆單**確實成交了**。寫成失敗的話，隔天早上
-    # 那則「前一日部位沒收掉」的提醒會指著方向相反的東西叫人去平。
-    # ⚠️ **只有 1 口的單能這樣判斷。** 2026-09-02 實機誤報：使用者持有 1 口多單、
-    #    程式賣 2 口，券商把它拆成「平掉那 1 口 ＋ 開 1 口空單」，而回報只給
-    #    **一個**旗標（兩班都是 N）。這條規則的前提是「一筆單要嘛純開、要嘛純平」，
-    #    在混合單下不成立——那天單有成交、部位也平掉了，是檢查錯了。
-    #
-    #    整數口數下，1 口的單不可能混合：反向部位 ≥1 就是純平、=0 就是純開。
-    #    要混合必須 `0 < 反向部位 < 委託口數`，那需要委託 ≥ 2 口。
-    #    程式看不到帳戶部位（SPEC 的決定），但它知道自己送了幾口。
-    #
-    #    代價：**口數 ≥ 2 時沒有這道保護。** 那比誤報好——習慣忽略某類訊息的人，
-    #    真的出事那次也不會看。這一則正是叫人去看帳戶的訊息。
-    if record.lots is not None and record.lots > 1:
-        logger.info("委託是 %d 口，可能被券商拆成平倉＋新倉，倉別無法判讀，跳過對照",
-                    record.lots)
-    elif (record.entry_position_type and result.position_type
-            and record.entry_position_type == result.position_type):
-        reason = (f"出場沒有平到倉：早上與下午的倉別都是 "
-                  f"{result.position_type}，帳上可能多一口沒人管的部位")
-        logger.error("%s", reason)
-        return _finish(
-            build_exit_did_not_offset_payload(record, result.position_type, today),
-            remaining=0, exited=True, failure=reason)
+    # 📌 **這裡曾經比對進出場兩筆的倉別**（新倉／平倉），兩筆一樣就告警「下午那筆沒有平到倉」。
+    #    2026-11-15 拿掉：倉別是券商看**整個帳戶的淨部位**判斷的，PTS 在同一個帳戶交易同一個
+    #    微台合約之後，它的單夾在 OS 兩筆之間，一切正常也會兩筆都是新倉（誤報）、出事也可能
+    #    一開一平（漏報）。本來就只在 1 口時比對（2 口以上的混合單讀不出來，2026-09-02 誤報過）。
+    #    它防的「早上那口在盤中被手動平掉」改由使用規則擋：盤中不要手動平 OS 的口數。
 
     # 例行出場不發 Discord——使用者要求每天只有一則訊息（早上那則訊號）。
-    return _finish(remaining=0, exited=True)
+    # 唯一的例外是早上叫人「現在不要平，13:40 會先查」的那天：回一句查到了、平好了。
+    return _finish(remaining=0, exited=True,
+                   note=build_entry_resolved_payload(record, record.lots, today)
+                   if resolved else None)
 
 
 def run_account(broker, out=print) -> int:
@@ -1231,7 +1321,7 @@ def _build_runtime(require_account: bool = True):
 def main(argv=None) -> int:
     """排程的進入點。兩班各叫一次：
 
-        python main.py entry    08:44 起跑，開盤價一到就進場
+        python main.py entry    08:44 起跑，08:45:05 讀開盤價，08:46 進場
         python main.py exit     13:40 出場（結算日 13:30）
         python main.py account  查出可下單的帳號（第一次設定時用）
 
@@ -1242,7 +1332,7 @@ def main(argv=None) -> int:
 
     parser = argparse.ArgumentParser(description="OS 策略")
     parser.add_argument("stage", choices=("entry", "exit", "account"),
-                        help="entry=08:44 起跑、開盤價一到就進場，exit=13:40 出場，"
+                        help="entry=08:44 起跑、08:46 進場，exit=13:40 出場，"
                              "account=查出可下單的帳號（給第一次設定的人用）")
     args = parser.parse_args(argv)
 
@@ -1275,7 +1365,7 @@ def main(argv=None) -> int:
 
     # 日期與時刻**一起取**，而且只取這一次。分兩次呼叫的話，跨午夜那一瞬間
     # 會拿到互相矛盾的兩個值。日期與起跑時刻從這裡當參數傳進流程；
-    # 進場另外需要一個會走的時鐘（等到 08:45:05、重試到 entry_cutoff，ADR-0006）。
+    # 進場另外需要一個會走的時鐘（等到 08:45:05、重試到 entry_cutoff、等到 08:46 送單，ADR-0006、0007）。
     started = datetime.now()
     today = started.date()
     if args.stage == "entry":

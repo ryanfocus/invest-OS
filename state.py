@@ -122,20 +122,14 @@ class PositionRecord:
     # 不確定的是**哪一筆委託**（`UNCERTAIN_ENTRY` / `UNCERTAIN_EXIT`）。
     # 只有 status 為 UNCERTAIN 時才有值——見上方常數的說明。
     uncertain_stage: str = ""
-    # 券商說**早上那筆**對淨部位做了什麼：`N` 新倉、`O` 平倉。
+    # **已交給使用者手動平**（2026-11-15）：一則寫明「買進／賣出 幾口」的告警確定送到了。
+    # 之後程式不再對這些口數送單、也不再叫人平一次——使用者照第一則平過，重跑出場或
+    # 隔天早上的提醒再叫他平，就是反向新倉（SPEC 使用者故事 46）。告警沒送到就不記，
+    # 留給重跑或隔天早上的提醒。
     #
-    # 存下來只為了一件事：下午出場後拿它跟出場那筆比。兩者**必然相反**
-    # （早上開了就下午平；早上平掉使用者的部位（跨越零）就下午開一口還回去）。
-    # 一樣代表下午沒平到任何東西，帳上多一口沒人管的部位。
-    #
-    # ⚠️ 那個「必然」只在**一筆單純開或純平**時成立。委託口數大於帳上反向部位時，
-    # 券商會拆成平倉＋新倉而只回一個旗標——2026-09-02 實測（持有 1 口多單、賣 2 口）
-    # 進出場兩筆都回 N，害這個檢查誤報。`main.run_exit` 因此只在 1 口時比對。
-    #
-    # ⚠️ **空字串是「不知道」，不是某個值。** 2026-08-25 之前寫下的記錄
-    # 沒有這一格，看不懂券商編碼時也是空的。拿「不知道」去比對只會得到
-    # 假警報，所以上層遇到空字串要**跳過檢查**。
-    entry_position_type: str = ""
+    # 刻意不併進 `exited`：那個欄位回答「部位還在不在」，交出去的口數可能還在帳上，
+    # 只是不歸程式管了。
+    handed_over: bool = False
 
     def __post_init__(self) -> None:
         """殘缺或自相矛盾的記錄比沒有記錄更糟——出場那一班會拿著它去下單。
@@ -225,6 +219,22 @@ class PositionRecord:
         return self.status == UNCERTAIN
 
 
+# 拿掉了、但線上的舊狀態檔還留著的欄位：讀到就丟掉。其他不認得的欄位仍然是「讀不懂」——
+# 那多半是新版程式寫的（退回舊版時）或手改打錯字，默默丟掉等於忽略一個可能很重要的值。
+#
+# 要拿掉一個欄位，就把它的名字加進來，**同一次改動**刪掉 `PositionRecord` 的欄位。
+# 只刪欄位的話，隔天讀到前一天寫的檔案就是 StateCorrupted；反過來，名字加進來卻沒刪欄位，
+# 那個欄位每次讀都會被丟掉（測試擋著這一種）。
+#
+# 與 `settings.OBSOLETE_KEYS` 不同，丟掉時不提醒：設定檔是使用者寫的，留著舊鍵他會以為有效；
+# 這個檔案是程式自己寫的，下一次寫入就不會再有那個欄位，沒有人需要被告知。
+_RETIRED_FIELDS = frozenset({
+    # 2026-11-30 拿掉：券商回報早上那筆的倉別（N 新倉／O 平倉）。11-15 拿掉倉別比對後就沒人讀
+    # （PTS 在同一個帳戶交易同一個合約，倉別看的是整個帳戶，見 `main.run_exit`）。
+    "entry_position_type",
+})
+
+
 def read_position(path: str = STATE_PATH) -> PositionRecord | None:
     """讀出狀態檔。檔案不存在回 `None`，讀不懂則拋 `StateCorrupted`。"""
     if not os.path.exists(path):
@@ -239,6 +249,7 @@ def read_position(path: str = STATE_PATH) -> PositionRecord | None:
     if not isinstance(data, dict):
         raise StateCorrupted(f"狀態檔 {path} 的內容不是物件：{type(data).__name__}")
 
+    data = {k: v for k, v in data.items() if k not in _RETIRED_FIELDS}
     known = {f.name for f in fields(PositionRecord)}
     unexpected = set(data) - known
     if unexpected:
@@ -283,7 +294,44 @@ def clear_position(path: str = STATE_PATH) -> None:
     """
     if os.path.exists(path):
         os.remove(path)
-        logger.info("狀態檔已清除（確認今日無部位）")
+        logger.info("狀態檔已清除。%s", NO_POSITION_LINE)
+
+
+# ⚠️ **「OS 部位：」這幾個字是告警的一部分，不要改。** 狀態檔讀不懂時，
+#    出場那則告警叫人到 log 找最後一行「OS 部位：」，照那一行寫的平倉
+#    （`notifiers.discord.build_exit_state_broken_payload`）。
+NO_POSITION_LINE = "OS 部位：沒有（確認沒有成交），什麼都不用做"
+
+
+def position_line(record: PositionRecord) -> str:
+    """一句話講清楚 OS 現在持有什麼、要平的話送什麼單。每次寫狀態檔都記進 log。
+
+    為什麼需要它：狀態檔讀不懂的那天，log 是唯一還在的記錄。帳戶 APP 上看到的是
+    使用者自己的部位、OS、PTS 加起來的淨額，看不出哪幾口是 OS 的
+    （2026-11-15 起 PTS 和 OS 在同一個帳戶交易同一個微台合約）。
+    所以這一行要能**照著做**：直接寫出要送的那張單，不是叫人自己推。
+    """
+    from broker import BUY, SELL
+    side = {BUY: "買進", SELL: "賣出"}
+    entry, close = side.get(record.side, record.side), side.get(record.exit_side, record.exit_side)
+    # 最後交易日寫進來：那天 13:30 之後合約已由交易所結算，照這一行送單只會在下個月份開新倉。
+    contract = (f"{record.order_code}（{record.contract_month}，"
+                f"最後交易日 {record.last_trading_day}）")
+    seq = f"委託序號 {record.order_seq}" if record.order_seq else "沒有拿到委託序號"
+    if record.handed_over:
+        return ("OS 部位：已交給你手動平——照當時那則 OS 告警做，做過了就什麼都不用做；"
+                "程式不會再送單")
+    if record.exited:
+        how = "自己平倉" if record.close_reason == BY_EXIT else "交易所結算"
+        return f"OS 部位：已了結（{how}），什麼都不用做"
+    if record.uncertain_entry:
+        return (f"OS 部位：不確定——進場委託（{seq}）{entry} {record.requested_lots} 口 {contract}"
+                f"，不知道成交幾口——要平就到券商 APP 查這筆成交了幾口，{close}那個口數")
+    if record.uncertain_exit:
+        return (f"OS 部位：不確定——出場委託（{seq}）{close} {contract}，不知道成交幾口"
+                f"——要平就到券商 APP 查這筆，委託口數減掉成交口數，就是還要{close}的口數")
+    return (f"OS 部位：{entry} {record.lots} 口 {contract}還沒平"
+            f"——要平就{close} {record.lots} 口")
 
 
 def write_position(record: PositionRecord, path: str = STATE_PATH) -> None:
@@ -308,7 +356,5 @@ def write_position(record: PositionRecord, path: str = STATE_PATH) -> None:
             os.unlink(tmp)
         raise
 
-    # ⚠️ 用 %s 不是 %d。lots 在「不確定」時是 None，%d 會讓 logging 內部拋
-    #    TypeError 並**把整行丟掉**——而那正是人在 13:40 排查時要找的那一行。
-    logger.info("狀態檔已更新：%s %s %s 口（狀態 %s）",
-                record.product, record.side, record.lots, record.status)
+    # ⚠️ 狀態檔讀不懂時，告警叫人照這一行平倉（見 `position_line`）。
+    logger.info("狀態檔已更新。%s", position_line(record))

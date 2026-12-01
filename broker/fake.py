@@ -63,7 +63,6 @@ class FakeBroker:
         reconnect_error: Exception | list | None = None,
         prepare_error: Exception | None = None,
         order_error: Exception | list | None = None,
-        position_type: str = "",
         accounts: list | None = None,
         fills: list | None = None,
         query_result: object = _UNSET,
@@ -73,9 +72,6 @@ class FakeBroker:
         self._script = list(script) if script is not None else None
         self._quotes = quotes
         self._login_error = login_error
-        # 券商回報的倉別。預設空字串＝「不知道」，與真實的『看不懂』一致——
-        # 想測倉別檢查的測試必須自己寫明，那件事因此在測試碼裡看得見。
-        self._position_type = position_type
         self._accounts = accounts or []
         self._contracts = contracts if contracts is not None else {
             code: ContractInfo(code=code, last_trading_day=20260819) for code in PRODUCT_CODES
@@ -107,6 +103,7 @@ class FakeBroker:
         self.orders: list = []
 
     def login(self) -> None:
+        """可以叫第二次，與真的一致（出場查完成交、送單前會再叫一次，見 `CapitalBroker.login`）。"""
         self.login_calls += 1
         self.calls.append("login")
         if self._login_error is not None:
@@ -188,8 +185,7 @@ class FakeBroker:
         else:
             filled = self._fills[0] if len(self._fills) == 1 else self._fills.pop(0)
         return OrderResult(filled_lots=filled,
-                           order_seq=f"FAKE{len(self.orders):09d}",
-                           position_type=self._position_type)
+                           order_seq=f"FAKE{len(self.orders):09d}")
 
     def query_filled_lots(self, *, order_seq, trading_day, requested_lots, sleep=None):
         """後備管道：主動問券商主機成交幾口。回 `None` 代表還是不知道。

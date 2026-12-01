@@ -11,7 +11,7 @@ from datetime import date, time
 
 import pytest
 
-from broker import BUY, MTX_CODE, OpenPrices, SELL, TMF_CODE, TX_CODE
+from broker import BUY, MTX_CODE, OpenPrices, SELL, TMF_CODE
 from broker.fake import FakeBroker
 from conftest import (
     CONTRACTS,
@@ -582,11 +582,14 @@ def test_a_repeat_run_after_a_confirmed_entry_stays_silent(state_file):
     assert notifier.sent == []
 
 
-def test_an_unconfirmed_fill_asks_for_human_confirmation(state_file):
-    """Discord 訊息要能讓人直接行動，不是只說「出錯了」。"""
+def test_an_unconfirmed_fill_says_what_to_do(state_file):
+    """Discord 訊息要能讓人直接行動，不是只說「出錯了」。
+
+    要做的事是「現在不要平，等 13:40」——13:40 會先查，查到就照常平倉
+    （tests/test_manual_close_alerts.py）。"""
     _, notifier, _ = _run(LONG_OPENS, broker=_unknown_fill_broker())
     assert "MTX08" in notifier.text, "要講出是哪個商品，否則不知道去看什麼"
-    assert "人工確認帳戶實際部位" in notifier.text, "要講出該做什麼，不是只說出事了"
+    assert "不要自己平" in notifier.text, "要講出該做什麼，不是只說出事了"
 
 
 def test_a_rejected_order_does_not_ask_the_user_to_check_the_account(state_file):
@@ -648,6 +651,50 @@ def test_a_corrupted_state_file_stops_the_order(state_file):
     assert broker.orders == []
     assert outcome.exit_code != 0
     assert len(notifier.sent) == 2, "訊號一則、狀態檔壞掉告警一則"
+
+
+# --- 「今天會不會送單」只決定一次（2026-11-30 架構候選 4）---
+#
+# 原本開關、方向、狀態檔、界線在五個地方各問一次，於是有兩種日子講錯話：
+# 本來就不會下單的日子，狀態檔讀不懂仍發「🚨 下單失敗」；補跑過了界線、訊號不動作，
+# 仍發「⏰ 這班太晚了，沒有下單」。兩則描述的都是一件不會發生的事。
+
+
+def test_an_unreadable_state_file_says_so_and_that_no_order_went_out(state_file):
+    """有方向、開關開著的日子：講清楚是狀態檔讀不懂，所以**沒有下單**。"""
+    state_file.write_text('{"trading_day": 2026', encoding="utf-8")
+    outcome, notifier, broker = _run(LONG_OPENS)
+    alert = notifier.sent[-1]["content"]
+    assert "狀態檔讀不懂" in alert
+    assert "沒有下單" in alert
+    assert "13:40" in alert, "13:40 也讀不到，會再發一則——先講好，免得以為是新的事"
+    assert broker.orders == []
+    assert outcome.exit_code != 0
+
+
+@pytest.mark.parametrize("opens, auto", [(LONG_OPENS, False), (NO_TRADE_OPENS, True)],
+                         ids=["開關關著", "不動作"])
+def test_an_unreadable_state_file_on_a_day_without_an_order_is_not_an_order_failure(
+        state_file, opens, auto):
+    """那天本來就不會下單。仍要講狀態檔讀不懂（它可能藏著前一天沒平的部位），
+    但不可以說「下單失敗」。"""
+    state_file.write_text('{"trading_day": 2026', encoding="utf-8")
+    outcome, notifier, broker = _run(opens, cfg=make_config(auto_order_enabled=auto))
+    alert = notifier.sent[-1]["content"]
+    assert "狀態檔讀不懂" in alert
+    assert "下單失敗" not in notifier.text
+    assert "本來就不會下單" in alert
+    assert broker.orders == []
+    assert outcome.exit_code != 0, "狀態檔壞了仍是要人看的一天"
+
+
+def test_a_late_run_with_a_no_trade_signal_says_nothing_extra():
+    """不動作的日子本來就不送單，過了界線也沒有「太晚了」可講——訊號那一則已經說了不動作。"""
+    outcome, notifier, broker = _run(NO_TRADE_OPENS, now=LATE)
+    assert broker.orders == []
+    assert "太晚" not in notifier.text
+    assert len(notifier.sent) == 1, "只有訊號那一則"
+    assert outcome.exit_code == 0
 
 
 def test_a_repeat_run_with_discord_off_does_not_claim_it_notified(state_file):

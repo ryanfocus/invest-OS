@@ -11,6 +11,9 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
+from broker import LoginFailed
 from conftest import REPO_ROOT
 
 
@@ -57,3 +60,197 @@ def test_capital_broker_exposes_the_expected_entry_point():
     assert capital.__all__ == ["CapitalBroker", "SystemClock"]
     assert hasattr(capital, "CapitalBroker")
     assert hasattr(capital, "SystemClock")
+
+
+# --- 登入可以叫第二次（2026-11-30 架構檢視抓到）---
+#
+# 出場那班在「早上不確定」的日子會登入兩次：先為了查成交（`main._resolve_uncertain`），
+# 查到口數之後送單前又一次。群益對第二次回 2003 SK_WARNING_LOGIN_ALREADY
+# 「ID已登入，無需重覆登入」（說明書 3.登入），原本非 0 一律 LoginFailed——
+# 本來查到答案就能自動平倉的一天，變成「出場登入失敗」、交給使用者手動平。
+# 假 broker 叫幾次都沒事，所以流程測試全綠；這裡直接打真的 adapter。
+
+
+class _StubCenter:
+    """群益的登入元件：依序回 `codes`，用完重複最後一個。"""
+
+    def __init__(self, *codes, agreement_error=None):
+        self._codes = list(codes)
+        self._agreement_error = agreement_error
+        self.login_calls = 0
+        self.agreement_calls = 0
+
+    def SKCenterLib_LoginSetQuote(self, user_id, password, quote):
+        self.login_calls += 1
+        return self._codes.pop(0) if len(self._codes) > 1 else self._codes[0]
+
+    def SKCenterLib_RequestAgreement(self, user_id):
+        self.agreement_calls += 1
+        if self._agreement_error is not None:
+            error, self._agreement_error = self._agreement_error, None
+            raise error
+        return 0
+
+    def SKCenterLib_GetReturnCodeMessage(self, code):
+        return {2003: "SK_WARNING_LOGIN_ALREADY", 1097: "SK_ERROR_TELNET_LOGINSERVER_FAIL"}.get(code, "")
+
+
+def _login_broker(center):
+    from broker.capital import CapitalBroker
+
+    broker = CapitalBroker("U1234", "pw")
+    broker._center = center                     # 已建好 COM，`_ensure_com` 直接跳過
+    broker._pump_for = lambda seconds: None
+    return broker
+
+
+def test_a_second_login_returns_without_going_back_to_the_broker():
+    """**查完成交再送單**的那條出場路徑就是這樣叫的。
+    再驗一次只會拿到 2003，還要多等一次聲明書。"""
+    center = _StubCenter(0)
+    broker = _login_broker(center)
+
+    broker.login()
+    broker.login()
+
+    assert center.login_calls == 1
+
+
+def test_already_logged_in_counts_as_logged_in():
+    """2003 的意思是「這個連線已經是登入狀態」，不是登入被拒。"""
+    broker = _login_broker(_StubCenter(2003))
+
+    broker.login()
+
+
+def test_a_rejected_login_still_fails_and_is_tried_again_next_time():
+    """被拒照舊 `LoginFailed`；而且**失敗不能被記成已登入**，下一次要真的再登入。"""
+    center = _StubCenter(1097, 0)
+    broker = _login_broker(center)
+
+    with pytest.raises(LoginFailed, match="1097"):
+        broker.login()
+    broker.login()
+
+    assert center.login_calls == 2
+
+
+def test_a_login_interrupted_after_the_broker_said_yes_is_finished_next_time():
+    """驗證過了、查聲明書時出錯 → 下一次從頭做：群益回 2003 照樣算成功，聲明書再查一次。
+
+    在查完聲明書之前就記成已登入的話，下一次會直接回來，沒等聲明書就去連報價主機（2018）。
+    """
+    center = _StubCenter(0, 2003, agreement_error=OSError("COM 呼叫失敗"))
+    broker = _login_broker(center)
+
+    with pytest.raises(OSError):
+        broker.login()
+    broker.login()
+
+    assert center.login_calls == 2
+    assert center.agreement_calls == 2
+
+
+def test_methods_that_need_a_login_refuse_after_a_rejected_one():
+    """「尚未登入」看的是真的登入成功了沒有，不是 COM 物件建好了沒有——
+    被拒之後元件已經建好，只看那個的話會一路往下走。"""
+    from broker import QuoteNotReady
+
+    broker = _login_broker(_StubCenter(1097))
+    with pytest.raises(LoginFailed):
+        broker.login()
+
+    with pytest.raises(QuoteNotReady, match="尚未登入"):
+        broker.subscribe_quotes()
+
+
+# --- 群益元件的 log 導到 logs/capital/（2026-11-30）---
+#
+# 元件的 log 含身分證字號。不設定的話它寫進「執行檔所在目錄」——用 venv 跑時是 Python 的
+# 安裝目錄，那裡沒人清（2026-08-06 起累積了 376 個檔）。說明書 4-1-1：`SKCenterLib_SetLogPath`
+# 要最先呼叫。
+
+
+class _FakeCom:
+    """假的 comtypes：讓 `login()` 從頭走完（建元件、註冊事件、登入），記下每一步的先後。"""
+
+    def __init__(self, set_log_path_code=0):
+        self.calls: list = []
+        self._code = set_log_path_code
+        com = self
+
+        class _Center:
+            def SKCenterLib_SetLogPath(self, path):
+                com.calls.append(("SetLogPath", path))
+                return com._code
+
+            def SKCenterLib_LoginSetQuote(self, user_id, password, quote):
+                com.calls.append(("Login",))
+                return 0
+
+            def SKCenterLib_RequestAgreement(self, user_id):
+                return 0
+
+            def SKCenterLib_GetReturnCodeMessage(self, code):
+                return ""
+
+        self.center = _Center()
+
+    def install(self, monkeypatch):
+        import types
+
+        import broker.capital as capital
+
+        def create(kind, interface=None):
+            self.calls.append(("Create", kind))
+            return self.center if kind == "SKCenterLib" else object()
+
+        client = types.ModuleType("comtypes.client")
+        client.gen_dir = ""
+        client.GetModule = lambda path: None
+        client.CreateObject = create
+        client.GetEvents = lambda source, sink: object()
+        sk = types.ModuleType("comtypes.gen.SKCOMLib")
+        for name in ("SKCenterLib", "SKReplyLib", "SKQuoteLib", "SKOrderLib"):
+            setattr(sk, name, name)
+            setattr(sk, "I" + name, None)
+        gen = types.ModuleType("comtypes.gen")
+        gen.SKCOMLib = sk
+        comtypes = types.ModuleType("comtypes")
+        comtypes.client, comtypes.gen = client, gen
+        for name, module in (("comtypes", comtypes), ("comtypes.client", client),
+                             ("comtypes.gen", gen), ("comtypes.gen.SKCOMLib", sk)):
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(capital, "_resolve_dll_path", lambda: "SKCOM.dll")
+
+
+def _broker_on(fake, monkeypatch):
+    from broker.capital import CapitalBroker
+
+    fake.install(monkeypatch)
+    broker = CapitalBroker("U1234", "pw")
+    broker._pump_for = lambda seconds: None
+    return broker
+
+
+def test_logging_in_points_the_component_logs_at_logs_capital_before_anything_else(monkeypatch):
+    """說明書 4-1-1：`SKCenterLib_SetLogPath` 要最先呼叫——建好登入元件之後、
+    建其他元件與登入之前。資料夾要先建好，元件不一定會自己建。"""
+    import housekeeping
+
+    fake = _FakeCom()
+    _broker_on(fake, monkeypatch).login()
+
+    expected = os.path.join(housekeeping.LOGS_PATH, "capital")
+    assert fake.calls[:3] == [("Create", "SKCenterLib"), ("SetLogPath", expected),
+                              ("Create", "SKReplyLib")]
+    assert ("Login",) in fake.calls
+    assert os.path.isdir(expected)
+
+
+def test_a_redirect_the_component_refuses_does_not_stop_the_login(monkeypatch):
+    """log 寫錯地方是個資保存期限的問題，不會讓交易出錯——為它賠掉整天不成比例。"""
+    fake = _FakeCom(set_log_path_code=999)
+    broker = _broker_on(fake, monkeypatch)
+    broker.login()
+    assert ("Login",) in fake.calls
