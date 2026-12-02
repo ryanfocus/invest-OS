@@ -1358,8 +1358,15 @@ def main(argv=None) -> int:
     if runtime is None:
         return 1
     config, broker, notify = runtime
+    try:
+        return _run_stage(args.stage, config, broker, notify)
+    finally:
+        # 收尾的回報斷線（3002）是我們自己關的，先講好，免得記成 ERROR。
+        broker.close()
 
-    if args.stage == "account":
+
+def _run_stage(stage: str, config, broker, notify) -> int:
+    if stage == "account":
         # 手動執行的查詢，不碰狀態檔、不發 Discord、不下單。
         return run_account(broker)
 
@@ -1368,7 +1375,7 @@ def main(argv=None) -> int:
     # 進場另外需要一個會走的時鐘（等到 08:45:05、重試到 entry_cutoff、等到 08:46 送單，ADR-0006、0007）。
     started = datetime.now()
     today = started.date()
-    if args.stage == "entry":
+    if stage == "entry":
         from broker.capital import SystemClock
         outcome = run_entry(config, today=today, broker=broker, notify=notify,
                             now=started.time(),

@@ -6,6 +6,7 @@ COM 呼叫本身沒辦法在測試環境驗證——那正是 broker 接縫存�
 `pytest` 收集測試都會失敗，整個專案在拿到憑證之前一行都測不了。
 """
 
+import logging
 import os
 import subprocess
 import sys
@@ -254,3 +255,40 @@ def test_a_redirect_the_component_refuses_does_not_stop_the_login(monkeypatch):
     broker = _broker_on(fake, monkeypatch)
     broker.login()
     assert ("Login",) in fake.calls
+
+
+# --- 程式收尾的回報斷線（2026-12-03）---
+#
+# 群益元件被放掉時會斷開回報連線，送來 `OnSolaceReplyDisconnect` 代碼 3002
+# （說明書錯誤碼表：SK_SUBJECT_CONNECTION_DISCONNECT「斷線」）。在 `close()` 以前，
+# 每班 log 的最後一行都是「[ERROR] 回報連線中斷，代碼 3002」——每天一行假的 ERROR，
+# 會讓人習慣忽略真的斷線。3002 本身分不出是誰關的，所以由 `close()` 先講好。
+
+
+def _logged_in_broker(monkeypatch):
+    broker = _broker_on(_FakeCom(), monkeypatch)
+    broker.login()
+    return broker
+
+
+def test_the_disconnect_after_close_is_logged_as_a_normal_shutdown(monkeypatch, caplog):
+    broker = _logged_in_broker(monkeypatch)
+    broker.close()
+    with caplog.at_level(logging.INFO, logger="broker.capital"):
+        broker._reply_events.OnSolaceReplyDisconnect("U1234", 3002)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "3002" in caplog.text
+
+
+def test_a_disconnect_before_close_is_still_an_error(monkeypatch, caplog):
+    """收尾以前的斷線是真的斷線：收不到成交推播。"""
+    broker = _logged_in_broker(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="broker.capital"):
+        broker._reply_events.OnSolaceReplyDisconnect("U1234", 3002)
+    assert [r.levelno for r in caplog.records if "3002" in r.getMessage()] == [logging.ERROR]
+
+
+def test_closing_a_broker_that_never_logged_in_does_nothing():
+    """登入失敗的那天，`main` 收尾時照樣會叫 `close()`。"""
+    from broker.capital import CapitalBroker
+    CapitalBroker("U1234", "pw").close()
