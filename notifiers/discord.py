@@ -172,6 +172,8 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
        那些口數就記成交給使用者（`handed_over`），不會走到這裡；這則送到之後
        呼叫端也照樣記下來。所以會收到這則的，只有那天 13:40 沒跑、中途結束、或告警
        沒送出去的部位——不記的話，沒成交的日子每天早上都會再叫人平一次。
+       兩個地方會發（2026-12-03，ADR-0008）：過了半夜才補跑的出場那班（交易日 08:40 以前、
+       或非交易日），以及隔天早上的進場那班——同一則，送到了誰都不會再發。
     ⚠️ **合約已經結算就不叫人送單**：交易所已經平掉了，送單只會在下一個月份開新倉。
     """
     day = str(record.trading_day)
@@ -188,11 +190,14 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
                   + f"成交了幾口，請自行{close}那個口數（0～{record.requested_lots} 口）。")
     elif record.uncertain_exit:
         what = f"{day_text} 的 {_contract(record)}：出場委託（{seq_text}）不知道成交幾口"
+        # 狀態檔不留不確定的口數；出場單送的是早上成交的口數，不會超過早上的委託口數。
         action = (_look_up(record.order_seq,
                            f"{day_text} 13:40 左右{close} {record.order_code} 的那一筆")
-                  + f"：委託口數減掉成交口數，就是還要自行{close}的口數。")
+                  + f"：委託口數減掉成交口數，就是還要自行{close}的口數"
+                  f"（0～{record.requested_lots} 口）。")
     else:
-        what = f"{day_text} 的 {side} {record.lots} 口 {_contract(record)}"
+        what = (f"{day_text} 的 {side} {record.lots} 口 {_contract(record)}"
+                + (f"（早上進場的委託序號 {record.order_seq}）" if record.order_seq else ""))
         action = f"請自行送出：**{close} {record.lots} 口 {record.order_code}**（{record.contract_month}）。"
 
     lines = [
@@ -202,7 +207,7 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
         what,
         "",
     ]
-    if record.last_trading_day < int(trading_date.strftime("%Y%m%d")):
+    if record.has_been_settled(trading_date):
         lines.append(f"這個合約 {record.last_trading_day} 已經結算，部位由交易所以結算價平掉了，"
                      "**不用送任何委託**。")
     else:
@@ -213,6 +218,9 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
             _ONLY_THESE_LOTS,
             "如果其實已經處理過了，就什麼都不用做。",
         ]
+        if record.is_settlement_day(trading_date):
+            lines.append(f"⚠️ 今天是這個合約的最後交易日，13:30 停止交易；過了 13:30 就由交易所"
+                         "以結算價平掉，不用送單。")
     lines += [
         "",
         "這則只發一次，程式不會再處理這幾口；OS 之後照常交易，不會動到它。",
@@ -368,6 +376,7 @@ def build_exit_switched_off_payload(record, trading_date: date) -> dict:
         "🚨 **自動下單已關閉，13:40 沒有平倉，部位還在**",
         "",
         f"請自行送出：**{close} {record.lots} 口 {record.order_code}**（{record.contract_month}）",
+        f"早上進場的委託序號：{record.order_seq or '（未取得）'}",
         f"如果你已經自己平掉這 {record.lots} 口，就什麼都不用做。",
         _ONLY_THESE_LOTS,
         _DEADLINE,
@@ -418,8 +427,11 @@ def build_exit_unknown_payload(record, reason: str, trading_date: date, *,
     會查到早上全部成交，算出「0 口要補」，部位就這樣過夜。
     """
     close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
+    # 重跑時狀態檔沒有口數（不確定就抹掉）。出場單送的是早上成交的口數，不會超過早上的
+    # 委託口數——重跑才發這則，代表第一則沒送到，所以範圍一定要寫（ADR-0008：沒寫口數的告警不用動作）。
     left = ("**還沒平的口數＝這筆出場委託沒有成交的口數"
-            + (f"（0～{record.lots - known_filled} 口）" if record.lots is not None else "")
+            + (f"（0～{record.lots - known_filled} 口）" if record.lots is not None
+               else f"（0～{record.requested_lots} 口）")
             + "。**")
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",
@@ -442,7 +454,7 @@ def build_exit_unknown_payload(record, reason: str, trading_date: date, *,
         #    時有數字（那時 record 還是 CONFIRMED），重跑讀回來就沒有了。
         #    印出 `None` 比不印更糟——這則訊息的用途正是叫人拿數字去對帳。
         + (f"{record.lots} 口" if record.lots is not None
-           else "口數見第一次那則通知（狀態檔不留不確定的口數）")
+           else f"最多 {record.requested_lots} 口（狀態檔不留不確定的口數）")
         + f"，委託序號 {exit_seq or '（未取得）'}",
         f"原因：{reason}",
         "",

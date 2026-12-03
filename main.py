@@ -143,6 +143,10 @@ FIRST_READ_AT = clock(8, 45, 5)
 # 送單時刻（2026-11-25 使用者決定，ADR-0007）。讀價與發訊號照舊在 08:45:05，
 # 單等到這一刻才送；08:46 之後才拿到開盤價就不等，拿到就送。
 ORDER_AT = clock(8, 46)
+# 交易日這個時刻以後，前一個交易日沒收掉的部位由當天的進場那班提醒，出場那班不講（ADR-0008）。
+# 進場那班 08:44 起跑（`tools/setup_schedule.ps1`），第一件事就是這個提醒；兩班同時講的話
+# 會收到兩則「只發一次」。比起跑早 4 分鐘：補跑的出場那班講完要一兩秒。
+LEFTOVER_HANDOFF_AT = clock(8, 40)
 FAST_RETRY_SECONDS = 1
 # 從第一次讀算起 55 秒——08:45:05 開始讀的話就是到 08:46:00
 FAST_RETRY_WINDOW_SECONDS = 55
@@ -912,7 +916,8 @@ class ExitOutcome:
     | 部分平掉 | False | 剩幾口 | 1 |
     | 完全失敗 | False | 全部 | 1 |
     | 日盤收盤後才要平，交給使用者 | False | 全部 | 1 |
-    | 前一個交易日沒收掉，交給使用者 | False | 全部（不確定時 None） | 1 |
+    | 前一個交易日沒收掉，交給使用者 | False | 全部（不確定時 None；合約已結算 0） | 1 |
+    | 前一個交易日沒收掉，交給當天進場那班講 | False | 0 | 0 |
     | 不確定，拒絕出場 | False | 不知道（None） | 1 |
 
     `exited` 只有**全部平掉**才是 True。部分成交不算——標成 True 的話，
@@ -1010,12 +1015,11 @@ def run_exit(
                              type(exc).__name__, exc)
         return outcome
 
-    def _past_day_session():
-        """日盤收了沒有。收了就回傳當下時刻（寫進告警），還沒就回 `None`。"""
+    def _hand_over_if_day_session_closed(record) -> ExitOutcome | None:
+        """日盤收了就不送單，發告警交給使用者並回傳結果（ADR-0008）；還沒收就回 `None`。"""
         at = clk.now().time()
-        return at if at >= DAY_SESSION_CLOSE else None
-
-    def _too_late(record, at) -> ExitOutcome:
+        if at < DAY_SESSION_CLOSE:
+            return None
         reason = f"{at.strftime('%H:%M:%S')} 才要平倉，日盤已收盤，未送單"
         logger.error("%s", reason)
         return _hand_over(build_exit_too_late_payload(record, at, today),
@@ -1045,21 +1049,25 @@ def run_exit(
         logger.info("部位已出場，不重複送單")
         return _quiet()
 
-    if record.trading_day < to_yyyymmdd(today):
+    if record.trading_day != to_yyyymmdd(today):
         # **前一個交易日的部位沒有收掉**（2026-12-03，ADR-0008）。那天 13:40 沒跑、
         # 這一班是過了半夜才開機補跑的，或是更晚的一班。不送單，講出來交給使用者——
-        # 跟隔天早上進場那班的提醒是同一則，誰先看到誰講，送到了就記成交給他（只發一次）。
+        # 跟隔天早上進場那班的提醒是同一則，送到了就記成交給他（只發一次）。
         # 原本這裡只看「今天」的記錄：日期一換就什麼都不做，要等隔天 08:44 才講。
+        # （比今天還晚的記錄只會來自調錯的電腦時鐘；跟進場那班一樣當成沒收掉的部位講出來。）
+        if is_trading_day(today) and clk.now().time() >= LEFTOVER_HANDOFF_AT:
+            # ⚠️ **交易日早上以後交給進場那班講，這一班不講。** 電腦從前一天 13:40 前一直關到
+            #    今天 08:44 以後，開機時兩班一起補跑、同時讀到這筆，會各發一則「只發一次」——
+            #    使用者照做兩次就是反向新倉。進場那班在交易日一定會跑，第一件事就是這個提醒。
+            logger.info("%s 的部位沒有收掉；交易日 %s 以後由進場那班提醒，這一班不講",
+                        record.trading_day, LEFTOVER_HANDOFF_AT.strftime("%H:%M"))
+            return _quiet()
         reason = f"{record.trading_day} 的部位沒有收掉，未送單"
         logger.error("%s", reason)
-        settled = record.last_trading_day < to_yyyymmdd(today)
         return _hand_over(build_stale_position_payload(record, today), record,
-                          remaining=0 if settled else record.lots, failure=reason)
+                          remaining=0 if record.has_been_settled(today) else record.lots,
+                          failure=reason)
 
-    if record.trading_day > to_yyyymmdd(today):
-        # 比今天還晚的記錄只會來自調錯的電腦時鐘。不認得的東西不碰。
-        logger.error("部位記錄的日期 %s 比今天還晚，不做任何事", record.trading_day)
-        return _quiet()
     if not is_trading_day(today):
         # 今天的記錄不會出現在非交易日（進場那班不交易）；留著守門。
         logger.info("%s 非交易日，靜默結束", today)
@@ -1170,9 +1178,8 @@ def run_exit(
 
     # 日盤收了就不送單（ADR-0008）。放在登入前：不送單就不必連線。
     # 不確定的那筆在上面已經查過了，走到這裡口數是知道的，告警寫得出確切口數。
-    late = _past_day_session()
-    if late is not None:
-        return _too_late(record, late)
+    if (stopped := _hand_over_if_day_session_closed(record)) is not None:
+        return stopped
 
     # 登入放在重試迴圈**外面**：重試的是委託，不是身分驗證。
     # 早上不確定、剛查過成交的話這裡已經登入過，`login()` 會直接回來（2026-11-30 以前會失敗）。
@@ -1187,9 +1194,8 @@ def run_exit(
     result, last_error = None, None
     for attempt in range(1, attempts + 1):
         # 每次送之前都看一次：送不出去的單隔 60 秒重試，13:43 開始的那一班，第三次就在收盤後。
-        late = _past_day_session()
-        if late is not None:
-            return _too_late(record, late)
+        if (stopped := _hand_over_if_day_session_closed(record)) is not None:
+            return stopped
         try:
             result = broker.place_order(request)
             break

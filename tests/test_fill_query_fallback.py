@@ -486,18 +486,15 @@ def test_an_exploding_query_still_lets_the_afternoon_ask_for_help():
     assert "不確定持有幾口" in notifier.text
 
 
-def test_rerunning_the_entry_stage_does_not_misdescribe_an_uncertain_exit(caplog):
-    """13:40 之後重跑早班時，記錄上的不確定可能是**出場**那一筆。
-
-    「早上送出的委託仍未確認成交」講的是進場單，而實際不確定的是那筆**賣出**的出場單——
-    log 寫錯，事後照著查的人會去查一筆早就成交的單。
-    （2026-12-03 以前這裡還會發一則同樣講錯的 Discord；現在只寫 log。）
+def test_rerunning_the_entry_stage_does_not_treat_an_uncertain_exit_as_the_entry():
+    """13:40 之後重跑早班時，記錄上的不確定可能是**出場**那一筆。那筆由出場那班處理
+    （告警交給使用者），進場這一班沒有待辦的事——當成「早上的委託還不確定」的話，
+    這一班會以錯誤結束，而那句話講的是一筆早就成交的進場單。
+    （2026-12-03 以前這裡還會發一則同樣講錯的 Discord。）
 
     突變測試抓到：把這裡的 `uncertain_entry` 換回 `is_uncertain`，
     436 條測試全綠。
     """
-    import logging
-    caplog.set_level(logging.INFO)
     from state import UNCERTAIN_EXIT
     write_position(
         _uncertain_record(uncertain_stage=UNCERTAIN_EXIT, order_seq="EXIT_SEQ_999"),
@@ -505,7 +502,7 @@ def test_rerunning_the_entry_stage_does_not_misdescribe_an_uncertain_exit(caplog
     )
     broker = FakeBroker(script=[OPENS], contracts=CONTRACTS)
     notifier = RecordingNotifier()
-    run_entry(
+    outcome = run_entry(
         make_config(auto_order_enabled=True), today=D, broker=broker,
         now=ON_TIME,
         notify=notifier, sleep=lambda _s: None,
@@ -514,14 +511,12 @@ def test_rerunning_the_entry_stage_does_not_misdescribe_an_uncertain_exit(caplog
     )
     assert broker.orders == [], "今日已有記錄，不可以重複進場"
     assert notifier.sent == []
-    assert "早上送出的委託" not in caplog.text, "那是進場單的說法，這裡不確定的是出場單"
+    assert outcome.exit_code == 0, "不確定的是出場單，進場這一班沒有待辦的事"
 
 
-def test_rerunning_the_entry_stage_logs_an_uncertain_entry(caplog):
-    """對照組：不確定的**確實是進場**那一筆時，log 要講出來、結束碼非 0。
+def test_rerunning_the_entry_stage_with_an_uncertain_entry_ends_with_an_error():
+    """對照組：不確定的**確實是進場**那一筆時，這一天還沒結束——結束碼非 0。
     不發訊息（2026-12-03，ADR-0008）：出場那班會再查，查不到才發告警。"""
-    import logging
-    caplog.set_level(logging.INFO)
     write_position(_uncertain_record(), path=state_path())
     broker = FakeBroker(script=[OPENS], contracts=CONTRACTS)
     notifier = RecordingNotifier()
@@ -534,7 +529,6 @@ def test_rerunning_the_entry_stage_logs_an_uncertain_entry(caplog):
     )
     assert broker.orders == [] and notifier.sent == []
     assert outcome.exit_code == 1
-    assert "早上送出的委託" in caplog.text
 
 
 def test_an_entry_lookup_that_contradicts_the_fills_already_seen_is_not_trusted():

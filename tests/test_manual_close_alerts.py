@@ -94,12 +94,11 @@ def _entry_broker(order_seq=ENTRY_SEQ, query_result=None):
 # 查到了」，只為了回應早上那則。兩則都拿掉：13:40 也查不到時才發告警，寫明要平幾口。
 
 
-def test_the_morning_sends_only_the_signal_when_the_fill_is_unknown(caplog):
-    caplog.set_level(logging.INFO)
+def test_the_morning_sends_only_the_signal_when_the_fill_is_unknown():
     notifier = _entry(_entry_broker())
     assert len(notifier.sent) == 1 and "訊號" in notifier.text, notifier.text
-    assert any(r.levelno == logging.ERROR and "成交回報未確認" in r.getMessage()
-               for r in caplog.records), "不發訊息，但 log 要留下來"
+    record = read_position(path=state_path())
+    assert record.uncertain_entry and record.order_seq == ENTRY_SEQ, "不發訊息，但要記下來給出場那班查"
 
 
 def test_an_entry_rerun_with_an_unknown_fill_sends_nothing():
@@ -176,7 +175,7 @@ def test_switching_off_after_entry_names_the_lots_still_held():
     _, notifier = _exit(broker, _record(lots=2), auto=False)
     text = notifier.text
     assert broker.orders == []
-    assert "賣出 2 口 MTX08" in text, text
+    assert "賣出 2 口 MTX08" in text and ENTRY_SEQ in text, text
     assert "成交回報" not in text, f"口數是確定的，不是收不到回報：{text}"
     assert ONLY_THESE_LOTS in text, text
 
@@ -444,6 +443,7 @@ def test_the_exit_run_reports_a_leftover_position_without_trading(today):
     _, notifier = _exit(broker, today=today, now=time(1, 30))
     assert broker.orders == []
     assert "沒有收掉" in notifier.text and "賣出 2 口 MTX08" in notifier.text, notifier.text
+    assert ENTRY_SEQ in notifier.text, notifier.text
 
 
 def test_a_leftover_reported_by_the_exit_run_is_not_reported_again_in_the_morning():
@@ -451,3 +451,31 @@ def test_a_leftover_reported_by_the_exit_run_is_not_reported_again_in_the_mornin
     _exit(FakeBroker(), today=SATURDAY, now=time(10, 0))
     text = _entry(FakeBroker(script=[NO_TRADE_OPENS], contracts=CONTRACTS)).text
     assert "沒有收掉" not in text, text
+
+
+def test_when_both_runs_start_together_on_a_trading_morning_only_one_alert_goes_out():
+    """電腦從前一天 13:40 前一直關到今天 08:44 以後：開機時補跑的出場那班與今天的進場那班
+    一起啟動，同時讀到同一筆沒收掉的部位。兩班都講就是兩則「只發一次」，照做兩次是反向新倉。
+    交易日 08:40 以後由進場那班講，出場那班不講。"""
+    write_position(_record(trading_day=20260807, lots=2), path=state_path())
+    _, exit_said = _exit(FakeBroker(), today=D, now=time(9, 0))
+    entry_said = _entry(FakeBroker(script=[NO_TRADE_OPENS], contracts=CONTRACTS))
+    alerts = [p for p in exit_said.sent + entry_said.sent if "沒有收掉" in p["content"]]
+    assert len(alerts) == 1, exit_said.text + entry_said.text
+
+
+def test_a_leftover_on_the_contracts_last_day_says_it_stops_trading_at_1330():
+    """合約今天最後交易：13:30 以後送單只會在下一個月份開新倉。"""
+    write_position(_record(trading_day=20260807, last_trading_day=20260810, lots=2),
+                   path=state_path())
+    _, notifier = _exit(FakeBroker(), today=D, now=time(1, 30))
+    assert "賣出 2 口 MTX08" in notifier.text and "13:30 停止交易" in notifier.text, notifier.text
+
+
+def test_an_unknown_exit_repeated_on_a_rerun_still_names_the_range():
+    """出場收不到回報的告警沒送到，重跑才再講——使用者手上沒有第一則，口數範圍一定要寫
+    （沒寫口數的告警不用動作，那幾口就會留著）。"""
+    broker = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001"), query_result=None)
+    _exit(broker, _record(lots=2), notifier=DiscordDown())
+    _, second = _exit(FakeBroker())
+    assert "EXIT0001" in second.text and "0～2 口" in second.text, second.text

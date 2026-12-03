@@ -192,6 +192,11 @@ class PositionRecord:
         from broker import to_yyyymmdd
         return self.last_trading_day == to_yyyymmdd(day)
 
+    def has_been_settled(self, day) -> bool:
+        """`day` 之前合約就已經結算了：交易所已經平掉部位，叫人送單只會在下一個月份開新倉。"""
+        from broker import to_yyyymmdd
+        return self.last_trading_day < to_yyyymmdd(day)
+
     @property
     def uncertain_entry(self) -> bool:
         """不確定的是**早上那筆進場單**——查得到就能自動復原、照常平倉。"""

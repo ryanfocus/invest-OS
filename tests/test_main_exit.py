@@ -14,7 +14,7 @@
 
 import io
 from dataclasses import replace
-from datetime import date
+from datetime import date, time
 
 import pytest
 
@@ -45,7 +45,7 @@ def _record(**overrides) -> PositionRecord:
     return PositionRecord(**base)
 
 
-def _run(record=None, cfg=None, broker=None, today=D, fills=None, order_error=None,
+def _run(record=None, cfg=None, broker=None, today=D, now=EXIT_ON_TIME, fills=None, order_error=None,
          raw_state=None):
     if raw_state is not None:
         # 讀不懂的狀態檔只能用寫壞的檔案做出來——`write_position` 會擋下
@@ -60,7 +60,7 @@ def _run(record=None, cfg=None, broker=None, today=D, fills=None, order_error=No
         today=today,
         broker=broker,
         notify=notifier,
-        now=EXIT_ON_TIME,
+        now=now,
         sleep=lambda _s: None,
         state_path=state_path(),
     )
@@ -126,11 +126,12 @@ def test_no_record_means_no_order():
 
 
 def test_yesterdays_record_is_not_todays_position():
-    """隔夜殘留的舊記錄不是今天的部位：不送單（拿它去平，使用者若已經平過就是反向新倉），
-    但要講出來，交給使用者（2026-12-03，ADR-0008；原本什麼都不做，等隔天早上才講）。"""
+    """隔夜殘留的舊記錄不是今天的部位：不送單（拿它去平，使用者若已經平過就是反向新倉）。
+    交易日 13:40 這一班也不講——當天早上的進場那班已經講過（或正在講），兩班都講就是兩則
+    「只發一次」。半夜補跑、週末那幾種見 test_manual_close_alerts.py（ADR-0008）。"""
     _, notifier, broker = _run(_record(trading_day=20260807))
     assert broker.orders == []
-    assert "沒有收掉" in notifier.text, notifier.text
+    assert notifier.sent == [], notifier.text
 
 
 def test_an_already_exited_record_is_not_exited_again():
@@ -542,15 +543,16 @@ def test_the_unknown_exit_message_never_prints_a_placeholder_for_missing_lots():
 
     記成「不確定」的那一刻，`PositionRecord` 的規定就把口數抹掉了
     （`UNCERTAIN ⇒ lots is None`）。所以這則訊息第一次發有數字、
-    重跑就沒有。印 `None` 會讓一則「請去對帳」的訊息看起來像故障，
-    而使用者手上唯一的數字其實在第一次那則通知裡。
+    重跑就沒有。印 `None` 會讓一則「請去對帳」的訊息看起來像故障。
+    重跑才發這則，代表第一則沒送到——使用者手上沒有那個數字，所以寫上界
+    （出場單送的是早上成交的口數，不超過早上的委託口數；2026-12-03，ADR-0008）。
     """
     from state import UNCERTAIN_EXIT
     _, notifier, broker = _run(
         _record(lots=None, status=UNCERTAIN, uncertain_stage=UNCERTAIN_EXIT))
     text = notifier.sent[0]["content"]
     assert "None" not in text, f"訊息裡印出了 None：\n{text}"
-    assert "第一次" in text, "沒有告訴使用者去哪裡找那個數字"
+    assert "0～2 口" in text, "沒有寫口數範圍——沒寫口數的告警，使用者不會動作"
     assert broker.orders == [], "不確定的出場單絕不可以再送一次"
 
 
@@ -558,7 +560,7 @@ def test_the_unknown_exit_message_never_prints_a_placeholder_for_missing_lots():
 # 出場那班的結局規則：**有東西要講 ⟺ 非零結束碼**
 # ─────────────────────────────────────────────────────────
 #
-# 15 個出口全部滿足這條規則，但 2026-08-23 架構檢視之前，
+# 所有出口都滿足這條規則（2026-08-23 量的時候 15 個，2026-12-03 ADR-0008 再補 6 列）。2026-08-23 架構檢視之前，
 # 它在程式裡**沒有任何一處代表它**——`ExitOutcome` 被直接建了 12 次。
 # commit b6187c0／fd4bd04 兩次改動落在這裡不是巧合。
 #
@@ -573,7 +575,8 @@ def _exit_scenarios():
     from state import UNCERTAIN_EXIT
     settle = dict(trading_day=20260819, last_trading_day=20260819)
     return [
-        ("非交易日",        dict(record=_record(), today=date(2026, 8, 16))),
+        # 今天的記錄不會出現在非交易日（進場那班不交易）；這一列守的是那道守門。
+        ("非交易日",        dict(record=_record(trading_day=20260816), today=date(2026, 8, 16))),
         ("今日無記錄",      dict(record=None)),
         ("已出場",          dict(record=_record(exited=True, close_reason="EXIT"))),
         ("結算日正常",      dict(record=_record(**settle), today=SETTLEMENT)),
@@ -601,6 +604,14 @@ def _exit_scenarios():
                                 broker=FakeBroker(query_result=0))),
         ("出場登入失敗",    dict(record=_record(),
                                 broker=FakeBroker(login_error=RuntimeError("斷線")))),
+        # 以下是 2026-12-03（ADR-0008）新增的出口。
+        ("前一個交易日沒收掉（半夜補跑）", dict(record=_record(trading_day=20260807), now=time(1, 30))),
+        ("前一個交易日沒收掉（交給進場那班）", dict(record=_record(trading_day=20260807))),
+        ("週末發現沒收掉",  dict(record=_record(trading_day=20260814), today=date(2026, 8, 16))),
+        ("日盤收盤後",      dict(record=_record(), now=time(14, 0))),
+        ("重試拖過收盤",    dict(record=_record(), now=time(13, 43, 30),
+                                broker=FakeBroker(order_error=[OrderFailed("忙"), OrderFailed("忙")]))),
+        ("非交易日狀態檔讀不懂", dict(raw_state='{"trading_day": 202608', today=date(2026, 8, 16))),
     ]
 
 
@@ -614,7 +625,7 @@ def test_saying_something_and_a_non_zero_exit_code_go_together(label):
     """**每一種結局都要滿足：發了訊息 ⟺ exit_code 非零。**
 
     下面那張表涵蓋 `run_exit` 的**每一個出口**——2026-08-23 用執行軌跡
-    實際量過，15 個全中。
+    實際量過，15 個全中；2026-12-03（ADR-0008）再補 6 個。
 
     ⚠️ **沒有任何機制強迫它保持完整。** 加一種新結局時要自己來補一列，
     漏了不會變紅，只會靜靜地少測一個出口。這段原本寫「忘了同步這裡就會紅」，
@@ -622,10 +633,8 @@ def test_saying_something_and_a_non_zero_exit_code_go_together(label):
     （狀態檔讀不懂、查出早上沒成交、出場登入失敗）。
     """
     outcome, notifier, _broker = _run(**_scenario(label))
-    # 唯一的例外是 `_finish(note=...)`：早上那筆「收不到成交回報」，13:40 查到答案並了結時
-    # 回的那一句「✅ 早上那筆查到了」——講了，但不算有事（2026-11-15）。
-    alerts = [p for p in notifier.sent if "✅" not in p["content"]]
-    said_something = alerts != []
+    # 2026-11-15～12-03 有過一個例外（「✅ 早上那筆查到了」講了但不算有事），已經拿掉。
+    said_something = notifier.sent != []
     assert said_something == (outcome.exit_code != 0), (
         f"「{label}」違反規則：發了 {len(notifier.sent)} 則訊息，"
         f"但 exit_code={outcome.exit_code}"

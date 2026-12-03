@@ -20,7 +20,8 @@ from datetime import date, datetime, timedelta
 import main
 import settings as settings_module
 from broker import SELL
-from notifiers.discord import build_stale_position_payload
+from notifiers.discord import (build_exit_failed_payload, build_exit_too_late_payload,
+                               build_stale_position_payload)
 from state import UNCERTAIN, UNCERTAIN_ENTRY, PositionRecord
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -92,3 +93,25 @@ def test_the_exit_run_is_scheduled_inside_the_day_session():
     exit_at = _scheduled_time("exit")
     close = datetime.combine(exit_at.date(), main.DAY_SESSION_CLOSE)
     assert close - exit_at >= timedelta(minutes=3), f"出場排在 {exit_at:%H:%M}，離收盤太近"
+
+
+def test_the_alerts_name_the_day_session_close_the_exit_run_uses():
+    """告警講的收盤時刻要跟 `main.DAY_SESSION_CLOSE` 一致（ADR-0008）。notifiers 不能 import main，
+    只能靠這條測試對齊。講錯的話，人會以為還來得及在日盤平，或以為程式還會自己平。"""
+    record = PositionRecord(
+        trading_day=20261201, product="TM0000AM", order_code="TM2612",
+        contract_month="202612", side=SELL, lots=1, requested_lots=1,
+        last_trading_day=20261216, order_seq="SEQ1",
+    )
+    close = f"{main.DAY_SESSION_CLOSE:%H:%M}"
+    day = date(2026, 12, 1)
+    for payload in (build_exit_too_late_payload(record, main.DAY_SESSION_CLOSE, day),
+                    build_exit_failed_payload(record, "拒絕", day)):
+        assert close in payload["content"], payload["content"]
+
+
+def test_leftovers_are_handed_to_the_entry_run_before_it_starts():
+    """交易日 `main.LEFTOVER_HANDOFF_AT` 以後，前一個交易日沒收掉的部位由進場那班講，
+    出場那班不講（ADR-0008）。這個時刻晚過進場起跑的話，開機時一起補跑的兩班會各發一則
+    「只發一次」。"""
+    assert main.LEFTOVER_HANDOFF_AT < _scheduled_entry_time().time()
