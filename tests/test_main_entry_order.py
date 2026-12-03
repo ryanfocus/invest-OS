@@ -498,7 +498,8 @@ def test_yesterdays_record_does_not_block_todays_entry(state_file):
 #
 # 「委託失敗」與「不知道成交沒有」是兩件完全不同的事：
 #   委託失敗   → 確定沒有部位 → 下午什麼都不用做
-#   回報沒回來 → **可能已經成交** → 下午絕不可以自動送單，要人去看帳戶
+#   回報沒回來 → **可能已經成交** → 記成「不確定」，出場那班再查；查不到絕不自動送單，
+#                發告警寫明要平幾口。早上不發訊息（2026-12-03，ADR-0008）。
 #
 # 混為一談的代價：當成失敗處理 → 不寫狀態檔 → 13:40 不去平 → 部位進夜盤。
 
@@ -560,19 +561,18 @@ def test_the_uncertain_record_says_how_many_lots_were_ordered(state_file):
     assert record.lots is None, "成交幾口仍然是不知道"
 
 
-# --- 不確定之後重跑：不可以靜默 ---
+# --- 不確定之後重跑：不發訊息，但不算正常結束 ---
 
 
-def test_a_repeat_run_after_an_uncertain_morning_is_not_silent(state_file):
-    """**「絕不在不確定自己持有什麼的狀態下靜默結束」對重跑也成立。**
-
-    早上留下不確定記錄之後，人再跑一次通常正是因為想知道現在怎麼了。
-    這時候什麼都不說，看起來就像「已經沒事了」——但帳上可能還有部位。
-    """
+def test_a_repeat_run_after_an_uncertain_morning_sends_nothing_but_ends_with_an_error(state_file):
+    """早上留下不確定記錄之後重跑：不送單、不發訊息（2026-12-03，ADR-0008）——
+    這時候使用者什麼都不用做，出場那班會再查。但事情還沒解決，結束碼不可以是 0，
+    `notified` 也不可以宣稱通知了。"""
     _run(LONG_OPENS, broker=_unknown_fill_broker())
-    outcome, notifier, _ = _run(LONG_OPENS)
-    assert notifier.sent != [], "不確定還沒解決，不可以靜悄悄結束"
+    outcome, notifier, broker = _run(LONG_OPENS)
+    assert broker.orders == [] and notifier.sent == [], notifier.text
     assert outcome.exit_code != 0
+    assert outcome.notified is False
 
 
 def test_a_repeat_run_after_a_confirmed_entry_stays_silent(state_file):
@@ -582,20 +582,8 @@ def test_a_repeat_run_after_a_confirmed_entry_stays_silent(state_file):
     assert notifier.sent == []
 
 
-def test_an_unconfirmed_fill_says_what_to_do(state_file):
-    """Discord 訊息要能讓人直接行動，不是只說「出錯了」。
-
-    要做的事是「現在不要平，等 13:40」——13:40 會先查，查到就照常平倉
-    （tests/test_manual_close_alerts.py）。"""
-    _, notifier, _ = _run(LONG_OPENS, broker=_unknown_fill_broker())
-    assert "MTX08" in notifier.text, "要講出是哪個商品，否則不知道去看什麼"
-    assert "不要自己平" in notifier.text, "要講出該做什麼，不是只說出事了"
-
-
 def test_a_rejected_order_does_not_ask_the_user_to_check_the_account(state_file):
-    """與上一條合起來，才是「兩者分得開」。
-
-    委託確定沒送出去就沒有部位，叫人去對帳只會製造無謂的緊張——
+    """委託確定沒送出去就沒有部位，叫人去對帳只會製造無謂的緊張——
     而狼來了喊多了，真正該行動的那一則就會被忽略。
 
     刻意寫成兩條獨立的測試而不是在同一條裡比對兩段文字：那樣寫的話，
@@ -695,60 +683,3 @@ def test_a_late_run_with_a_no_trade_signal_says_nothing_extra():
     assert "太晚" not in notifier.text
     assert len(notifier.sent) == 1, "只有訊號那一則"
     assert outcome.exit_code == 0
-
-
-def test_a_repeat_run_with_discord_off_does_not_claim_it_notified(state_file):
-    """**`notified` 是事實，不是意圖。**
-
-    `_order_failed` 的 docstring 已經寫下這條規則：「不寫死——Discord 關閉時
-    它是 False」。但重跑＋不確定那個出口把 `notified=True` 寫死了。
-
-    為什麼要緊：`notified` 是「使用者知道這件事了嗎」的唯一記錄。
-    宣稱通知了但其實沒有，等於在結果裡埋一個假的安心——
-    而這個出口正是「帳上可能有一個沒人管的部位」那一種。
-
-    467 條測試沒有一條用 `discord_enabled=False` 走到這條路徑。
-    """
-    from state import UNCERTAIN, UNCERTAIN_ENTRY
-    write_position(
-        PositionRecord(
-            trading_day=20260810, product=MTX_CODE, order_code="MTX08",
-            contract_month="202608", side=BUY, lots=None, requested_lots=2,
-            last_trading_day=20260819, status=UNCERTAIN,
-            uncertain_stage=UNCERTAIN_ENTRY, order_seq="SEQ1",
-        ),
-        path=str(state_file),
-    )
-    outcome = run_entry(
-        make_config(auto_order_enabled=True, discord_enabled=False),
-        today=D, broker=FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS),
-        notify=RecordingNotifier(), sleep=lambda _s: None,
-        state_path=str(state_file), observations_path=observations_path(),
-        fetch_official=lambda day: None,
-        now=ON_TIME,
-    )
-    assert outcome.notified is False, "Discord 關著就沒有通知，不可以宣稱有"
-    assert outcome.exit_code == 1, "但仍然要以錯誤結束——那個部位還沒人管"
-
-
-def test_a_repeat_run_with_discord_on_does_report_it_notified():
-    """對照組。少了它，上面那條可以靠「一律寫 False」通過。"""
-    from state import UNCERTAIN, UNCERTAIN_ENTRY
-    write_position(
-        PositionRecord(
-            trading_day=20260810, product=MTX_CODE, order_code="MTX08",
-            contract_month="202608", side=BUY, lots=None, requested_lots=2,
-            last_trading_day=20260819, status=UNCERTAIN,
-            uncertain_stage=UNCERTAIN_ENTRY, order_seq="SEQ1",
-        ),
-        path=state_path(),
-    )
-    outcome = run_entry(
-        make_config(auto_order_enabled=True, discord_enabled=True),
-        today=D, broker=FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS),
-        notify=RecordingNotifier(), sleep=lambda _s: None,
-        state_path=state_path(), observations_path=observations_path(),
-        fetch_official=lambda day: None,
-        now=ON_TIME,
-    )
-    assert outcome.notified is True

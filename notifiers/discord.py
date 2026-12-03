@@ -215,7 +215,7 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
         ]
     lines += [
         "",
-        "這則只發一次。今天照常交易——程式進出等量，不會動到它。",
+        "這則只發一次，程式不會再處理這幾口；OS 之後照常交易，不會動到它。",
     ]
     return {"content": "\n".join(lines)}
 
@@ -246,81 +246,6 @@ def build_entry_too_late_payload(signal: str, decided_at, cutoff, trading_date: 
         "或是開盤價一直拖到界線才拿到。",
     ]
     return {"content": "\n".join(lines)}
-
-
-_RUN_EXIT_BY_HAND = "手動執行一次 OS 的出場（run_stage.cmd exit）"
-
-
-def build_fill_unknown_payload(record, reason: str, trading_date: date, *,
-                               late: bool = False) -> dict:
-    """**委託送出去了，但不知道成交幾口。** 純函式，無 I/O。
-
-    與「下單失敗」刻意用不同的字眼與圖示：那一則確定沒有部位。
-
-    ⚠️ **這一則叫人「現在不要平」**（2026-11-15）。原本寫「今天下午不會自動平倉——
-       需要你自己處理」，但 ticket 09 之後 13:40 會先用委託序號查，查到就照常平倉。
-       照著先手動平的話，13:40 會再平一次，開出一個反向新倉。
-       查不到時 13:40 會發 `build_exit_blocked_payload`，那一則才寫明要平幾口——
-       **要人動手的指示只有一個出處**，兩則都叫人平，照做兩次就是反向新倉。
-       等到 13:40 不吃虧：OS 本來就持有到 13:40。
-       13:40 查到並平倉時會回一句（`build_entry_resolved_payload`），所以兩則都沒收到
-       就代表出場那班沒跑——這一則要講那時候怎麼辦。
-
-    `late`：早班在 13:40 之後重跑（重開機補跑），而這筆還沒交給使用者。那時「13:40 會先查」
-    已經不對了，要講的是現在去跑一次出場（2026-11-15 安全審查）。
-    """
-    lines = [
-        f"{trading_date.strftime('%Y/%m/%d')} OS",
-        "❓ 已送出委託，但**收不到成交回報**",
-        f"商品：{_contract(record)}",
-        f"委託：{_SIDE_TEXT.get(record.side, record.side)} {record.requested_lots} 口，"
-        f"委託序號 {record.order_seq or '（未取得）'}",
-        f"原因：{reason}",
-        "",
-    ]
-    if record.last_trading_day == record.trading_day:
-        # 結算日出場那班不送單也不查（`main.run_exit`），部位由交易所結算。
-        lines += [
-            "**現在不用處理，也不要自己平。**",
-            "今天是結算日：OS 的部位會由交易所以最後結算價平掉，不必送任何委託。"
-            "出場那班會再發一則，到時用委託序號對帳就好。",
-        ]
-    elif late:
-        lines += [
-            "**不要自己平。**已經過了 13:40，出場那班沒有處理這筆（電腦沒開，或程式中途結束）。",
-            f"請{_RUN_EXIT_BY_HAND}：它會先用委託序號查，查到就平倉並回一則確認；"
-            "查不到會發一則「不確定持有幾口」，寫明要平幾口，照那則做。",
-        ]
-    else:
-        lines.append("**現在不用處理，也不要自己平。**")
-        if record.order_seq:
-            lines += [
-                "13:40 出場時會先用委託序號向券商查這筆成交了幾口：查到就照常平倉，並回一則確認；"
-                "查不到會再發一則「不確定持有幾口」，寫明要平幾口，到時照那則做。",
-                "先自己平的話，13:40 查到成交會再平一次，開出一個反向新倉。",
-            ]
-        else:
-            lines.append(
-                "這筆沒有拿到委託序號，13:40 查不到成交了幾口，會再發一則「不確定持有幾口」，"
-                "寫明怎麼找這筆委託、要平幾口，到時照那則做。")
-        lines.append(f"13:45 前這兩種都沒收到，代表出場那班沒跑：請{_RUN_EXIT_BY_HAND}。")
-    return {"content": "\n".join(lines)}
-
-
-def build_entry_resolved_payload(record, lots: int, trading_date: date) -> dict:
-    """早上那筆「收不到成交回報」，13:40 查到了答案並照常了結。
-
-    **例行出場不發訊息，這是唯一的例外**：早上那則叫人「現在不要平，13:40 會先查」，
-    不回一句的話，13:40 的沉默分不出「平好了」與「出場沒跑」（2026-11-15 安全審查）。
-    """
-    head = f"{trading_date.strftime('%Y/%m/%d')} OS"
-    seq = record.order_seq or "（未取得）"
-    if lots == 0:
-        body = f"✅ 早上那筆（委託序號 {seq}）查到了：**沒有成交**，今天沒有部位，什麼都不用做。"
-    else:
-        body = (f"✅ 早上那筆（委託序號 {seq}）查到了：成交 {lots} 口，"
-                f"13:40 已照常平倉，什麼都不用做。")
-    return {"content": f"{head}\n{body}"}
 
 
 def build_exit_failed_payload(record, reason: str, trading_date: date) -> dict:
@@ -368,7 +293,7 @@ def build_partial_exit_payload(record, remaining: int, trading_date: date) -> di
 
 
 def build_exit_blocked_payload(record, trading_date: date, *, looked_up: bool = True) -> dict:
-    """早上那筆進場單是「不確定」，13:40 也沒能查到成交幾口，所以**刻意不出場**。
+    """早上那筆進場單是「不確定」，出場那班也沒能查到成交幾口，所以**刻意不出場**。
 
     這不是失敗，是拒絕猜測——不知道持有幾口就下單，可能開出反向新倉，
     比什麼都不做更糟。訊息要講清楚「系統為什麼不動」，否則看起來像壞掉。
@@ -378,7 +303,9 @@ def build_exit_blocked_payload(record, trading_date: date, *, looked_up: bool = 
     而不是叫人「確認帳戶實際部位」：APP 上的淨部位混著使用者自己與 PTS 的口數
     （2026-11-15）。
 
-    `looked_up=False`：自動下單開關關著，13:40 刻意不查（不碰下單元件），不可以講成「查不到」。
+    `looked_up=False`：自動下單開關關著，出場那班刻意不查（不碰下單元件），不可以講成「查不到」。
+
+    2026-12-03 起早上不再發「收不到成交回報」（ADR-0008），所以這是使用者第一次聽到這筆。
     """
     side = _SIDE_TEXT.get(record.side, record.side)
     close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
@@ -388,8 +315,8 @@ def build_exit_blocked_payload(record, trading_date: date, *, looked_up: bool = 
         "",
         f"早上送出過 {_contract(record)}{side} {record.requested_lots} 口的委託，"
         "但沒有收到成交回報，"
-        + ("13:40 也沒能向券商查到成交了幾口。" if looked_up
-           else "而自動下單已關閉，13:40 沒有向券商查。"),
+        + ("出場時也沒能向券商查到成交了幾口。" if looked_up
+           else "而自動下單已關閉，出場時沒有向券商查。"),
         f"委託序號：{record.order_seq or '（未取得）'}",
         "",
         f"**請自行{close} {_contract(record)}，口數＝這筆委託實際成交的口數"
@@ -399,6 +326,30 @@ def build_exit_blocked_payload(record, trading_date: date, *, looked_up: bool = 
         + f"成交了幾口，就{close}幾口；一口都沒成交就什麼都不用做。",
         _ONLY_THESE_LOTS,
         _DEADLINE,
+        _HANDED_OVER,
+    ]
+    return {"content": "\n".join(lines)}
+
+
+def build_exit_too_late_payload(record, decided_at, trading_date: date) -> dict:
+    """**日盤收盤後才要平倉，所以程式沒有送單。部位確定還在。** 純函式，無 I/O。
+
+    13:40 那班沒跑（多半是電腦沒開），開機後排程補跑時日盤已經收了；或是送不出去的單
+    重試拖過了 13:45。程式只在日盤送平倉單（ADR-0008）：原本補跑當下就送——兩盤之間
+    送不出去、夜盤會不會成交沒測過——使用者猜不到程式會不會、什麼時候動手，告警就只能
+    叫他「不要自己平，等程式」。現在直接交給他，寫明口數；送到了就不會再有人動這幾口。
+    """
+    close = _SIDE_TEXT.get(record.exit_side, record.exit_side)
+    lines = [
+        f"{trading_date.strftime('%Y/%m/%d')} OS",
+        "⏰ **日盤已收盤，OS 沒有平倉，部位還在**",
+        "",
+        f"要平倉時已經 {decided_at.strftime('%H:%M')}，過了 13:45 日盤收盤，程式不送單"
+        "（例如 13:40 時電腦沒開，開機後才補跑）。",
+        f"請自行送出：**{close} {record.lots} 口 {record.order_code}**（{record.contract_month}）",
+        f"早上進場的委託序號：{record.order_seq or '（未取得）'}",
+        _ONLY_THESE_LOTS,
+        "夜盤 15:00 開盤、隔天 05:00 收盤；來不及就在下一個交易日的日盤送出。",
         _HANDED_OVER,
     ]
     return {"content": "\n".join(lines)}

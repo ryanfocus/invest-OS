@@ -233,7 +233,7 @@ class _QuoteEvents:
 
 
 class SystemClock:
-    """正式環境給進場流程用的時鐘：牆上時間，與**會處理 COM 事件**的睡眠。
+    """正式環境給進出場流程用的時鐘：牆上時間，與**會處理 COM 事件**的睡眠。
 
     放在這裡而不是 `main`：broker 是群益元件唯一的出入口（SPEC 模組劃分），
     而「睡覺時要跑訊息幫浦」是 COM 的事。`main` 只知道它有 `now()` 與 `sleep()`。

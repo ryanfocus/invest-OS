@@ -107,6 +107,8 @@ class RecordingNotifier:
 # 進場那班準時執行的時刻（排程 08:44 叫醒，ADR-0006）。測試傳這個等於說「這天一切正常」，
 # 而想測時間關卡的就自己寫明幾點——「哪些測試在乎時間」因此在測試碼裡看得見。
 ON_TIME = time(8, 44)
+# 出場那班準時執行的時刻（排程 13:40 叫醒）。過了 13:45 日盤收盤，出場那班就不送單（ADR-0008）。
+EXIT_ON_TIME = time(13, 40)
 
 
 def make_config(**overrides) -> settings_module.Config:

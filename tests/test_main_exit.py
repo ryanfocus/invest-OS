@@ -20,7 +20,7 @@ import pytest
 
 from broker import BUY, MTX_CODE, SELL
 from broker.fake import FakeBroker
-from conftest import ON_TIME, RecordingNotifier, make_config, observations_path, state_path
+from conftest import EXIT_ON_TIME, ON_TIME, RecordingNotifier, make_config, observations_path, state_path
 from main import run_exit
 from state import UNCERTAIN, PositionRecord, read_position, write_position, UNCERTAIN_ENTRY
 
@@ -60,6 +60,7 @@ def _run(record=None, cfg=None, broker=None, today=D, fills=None, order_error=No
         today=today,
         broker=broker,
         notify=notifier,
+        now=EXIT_ON_TIME,
         sleep=lambda _s: None,
         state_path=state_path(),
     )
@@ -125,9 +126,11 @@ def test_no_record_means_no_order():
 
 
 def test_yesterdays_record_is_not_todays_position():
-    """隔夜殘留的舊記錄不是今天的部位。拿它去平會開出反向新倉。"""
-    _, _, broker = _run(_record(trading_day=20260807))
+    """隔夜殘留的舊記錄不是今天的部位：不送單（拿它去平，使用者若已經平過就是反向新倉），
+    但要講出來，交給使用者（2026-12-03，ADR-0008；原本什麼都不做，等隔天早上才講）。"""
+    _, notifier, broker = _run(_record(trading_day=20260807))
     assert broker.orders == []
+    assert "沒有收掉" in notifier.text, notifier.text
 
 
 def test_an_already_exited_record_is_not_exited_again():
@@ -138,7 +141,10 @@ def test_an_already_exited_record_is_not_exited_again():
 
 
 def test_a_non_trading_day_does_nothing():
-    _, notifier, broker = _run(_record(), today=date(2026, 8, 8))   # 週六
+    """週五正常出場之後的週六：沒有要講的事，也不連線。
+    （週末找到沒收掉的部位那一種，見 test_manual_close_alerts.py。）"""
+    done = _record(trading_day=20260807, exited=True, close_reason="EXIT")
+    _, notifier, broker = _run(done, today=date(2026, 8, 8))   # 週六
     assert broker.orders == []
     assert notifier.sent == []
     assert broker.login_calls == 0
@@ -498,7 +504,7 @@ def test_an_old_format_state_file_alerts_instead_of_crashing(tmp_path):
     notifier = RecordingNotifier()
     outcome = run_exit(
         make_config(auto_order_enabled=True), today=D, broker=broker,
-        notify=notifier, sleep=lambda _s: None, state_path=path,
+        notify=notifier, now=EXIT_ON_TIME, sleep=lambda _s: None, state_path=path,
     )
     assert broker.orders == [], "讀不懂就不准送單"
     assert notifier.sent != [], "而且一定要講出來"

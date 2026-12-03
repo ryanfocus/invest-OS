@@ -62,16 +62,15 @@ from state import (
     write_position,
 )
 from notifiers.discord import (
-    build_entry_resolved_payload,
     build_exit_blocked_payload,
     build_exit_failed_payload,
     build_exit_state_broken_payload,
     build_exit_switched_off_payload,
+    build_exit_too_late_payload,
     build_exit_unknown_payload,
     build_entry_state_broken_payload,
     build_entry_too_late_payload,
     build_stale_position_payload,
-    build_fill_unknown_payload,
     build_observation_conflict_payload,
     build_partial_exit_payload,
     build_settlement_uncertain_payload,
@@ -686,27 +685,14 @@ def _run_strategy(
         logger.info("今日已有部位記錄（%s %s %s 口，狀態 %s），不重複進場",
                     existing.product, existing.side, existing.lots, existing.status)
 
-        # `not existing.exited`：13:40 已經交給使用者（或結算日已由交易所了結）的記錄，
-        # 重跑早班不可以再叫人「現在不要平，等 13:40」——那會蓋過 13:40 那則的指示。
         if existing.uncertain_entry and not existing.exited and not existing.handed_over:
-            # ⚠️ **不確定的時候不可以靜默。** 人會再跑一次，多半正是因為想知道
-            #    現在怎麼了；這時什麼都不說，看起來就像「已經沒事了」，
-            #    但帳上可能還有一個沒人管的部位。
-            #
-            # 用 `uncertain_entry` 而不是 `is_uncertain`：13:40 之後重跑早班時，
-            # 記錄上的不確定可能是**出場**那一筆，而這則訊息講的是
-            # 「早上送出的委託仍未確認成交／方向：買進」——方向與委託都是錯的。
-            reason = "早上送出的委託仍未確認成交，狀態尚未解決"
+            # 早上那筆還不知道成交幾口。**只寫 log、不發訊息**（2026-12-03，ADR-0008）：
+            # 這時候使用者什麼都不用做——出場那班會再查，查不到才發告警寫明要平幾口。
+            # 原本這裡會再發一次「收不到成交回報，現在不要平」，那是一則叫人等的告警。
+            reason = "早上送出的委託仍未確認成交，交給出場那班查"
             logger.error("%s", reason)
-            # ⚠️ **`notified` 沿用 `_send` 的實際結果，不寫死。**
-            #    它是「使用者知道這件事了嗎」的唯一記錄，而這個出口正是
-            #    「帳上可能有一個沒人管的部位」那一種——宣稱通知了但其實沒有，
-            #    等於在結果裡埋一個假的安心。
-            #    這條規則 `_order_failed` 的 docstring 早就寫下了，這裡漏了。
-            notified = _send(build_fill_unknown_payload(
-                existing, reason, today, late=now >= _EXIT_TIME))
             return EntryOutcome(
-                signal=None, opens=None, notified=notified, exit_code=1, failure=reason
+                signal=None, opens=None, notified=False, exit_code=1, failure=reason
             )
 
         return EntryOutcome(
@@ -871,11 +857,12 @@ def _run_strategy(
             today=today, state_path=state_path,
         )
     except FillUnknown as exc:
-        # 委託送出去了但回報沒到。記錄已經在 _place_entry_order 裡寫好了，
-        # 這裡只負責叫人去看帳戶——訊息刻意與「下單失敗」不同：
-        # 那一則的正確反應是「不用管」，這一則是「馬上去確認部位」。
-        logger.error("成交回報未確認：%s", exc)
-        _send(build_fill_unknown_payload(exc.record, str(exc), today))
+        # 委託送出去了，回報沒到，查詢也答不出來。「不確定」的記錄已經在
+        # `_place_entry_order` 裡寫好了，出場那班會先用委託序號再查一次。
+        # **只寫 log、不發訊息**（2026-12-03，ADR-0008）：這時候使用者什麼都不用做；
+        # 出場那班也查不到，才發一則告警寫明要平幾口。原本這裡會發「收不到成交回報，
+        # 現在不要平，13:40 會先查」——一則叫人等的告警。
+        logger.error("成交回報未確認，交給出場那班查：%s", exc)
         return EntryOutcome(
             signal=result.signal, opens=opens, notified=notified, exit_code=1,
             failure=f"成交回報未確認：{exc}",
@@ -906,9 +893,12 @@ def _run_strategy(
     )
 
 
-# 出場那班的排程時刻（`tools/setup_schedule.ps1`）。早班重跑時拿來判斷「13:40 會先查」
-# 這句話還對不對——過了這個時刻，那一班可能已經跑過、也可能沒跑（電腦沒開）。
-_EXIT_TIME = clock(13, 40)
+# 日盤收盤。**出場那班只在這之前送平倉單**（2026-12-03，ADR-0008）。
+# 過了這個時刻還沒平（13:40 那班沒跑、開機後才補跑，或重試拖過收盤），一律不送單，
+# 發一則告警寫明要平幾口。原本補跑當下就送：13:45 前在日盤平、兩盤之間送不出去、
+# 15:00 後在夜盤平（從沒實測過）——使用者猜不到程式會不會、什麼時候動手，
+# 告警就只能叫他「不要自己平，等程式」。
+DAY_SESSION_CLOSE = clock(13, 45)
 
 
 @dataclass(frozen=True)
@@ -917,10 +907,12 @@ class ExitOutcome:
 
     | 結局 | `exited` | `remaining` | `exit_code` |
     |------|----------|-------------|-------------|
-    | 沒事做（無記錄／已出場／非交易日） | False | 0 | 0 |
+    | 沒事做（無記錄／已出場） | False | 0 | 0 |
     | 完全平掉 | **True** | 0 | 0 |
     | 部分平掉 | False | 剩幾口 | 1 |
     | 完全失敗 | False | 全部 | 1 |
+    | 日盤收盤後才要平，交給使用者 | False | 全部 | 1 |
+    | 前一個交易日沒收掉，交給使用者 | False | 全部（不確定時 None） | 1 |
     | 不確定，拒絕出場 | False | 不知道（None） | 1 |
 
     `exited` 只有**全部平掉**才是 True。部分成交不算——標成 True 的話，
@@ -949,17 +941,27 @@ def run_exit(
     broker,
     notify,
     *,
+    now: clock,
     sleep=time.sleep,
+    wall_clock=None,
     state_path: str,
 ) -> ExitOutcome:
     """出場流程：讀狀態檔 → 送出等量反向委託 → 更新狀態檔。
 
     刻意**不查商品清單**：下單代碼與最後交易日在早上進場時就寫進狀態檔了。
     13:40 再去連一次報價主機只是多一個會失敗的地方，而那時候失敗的代價是部位過夜。
+
+    **只在日盤送單**（`DAY_SESSION_CLOSE`，ADR-0008）。其他時候發現 OS 的部位還沒平——
+    日盤收盤後才補跑、或是前一個交易日留下的——一律不送單，發一則告警寫明要平幾口。
+
+    `now` 是這班開始的時刻；`wall_clock` 同 `run_entry`（正式環境傳 `SystemClock()`，
+    沒傳就從 `now` 開始、只有 `sleep` 會讓時間前進）。送單前看的是**當下**的時刻：
+    送不出去的單隔 60 秒重試，13:43 開始的那一班，第三次就落在收盤後。
     """
+    clk = wall_clock or _SteppedClock(datetime.combine(today, now), sleep)
 
     def _finish(payload=None, *, remaining, exited=False,
-                failure=None, skipped=False, note=None) -> ExitOutcome:
+                failure=None, skipped=False) -> ExitOutcome:
         """**出場那班唯一的出口。**
 
         它代表一條規則：**有東西要講 ⟺ 非零結束碼**。
@@ -973,16 +975,14 @@ def run_exit(
         只是使用者沒被通知到。寫成「notified ⟺ exit_code」的話，
         關掉 Discord 會讓所有異常的一天看起來都正常。
 
-        `note` 是唯一的例外：**講了，但不算有事**。只有一種——早上那筆「收不到成交
-        回報」，13:40 查到了答案並照常了結（2026-11-15）。早上那則叫人「現在不要平，
-        13:40 會先查」，不回一句的話，13:40 的沉默分不出「平好了」與「出場沒跑」。
+        2026-11-15～12-03 有過一個例外 `note`（講了但不算有事）：早上「收不到成交回報」
+        那天 13:40 查到答案時回的「✅ 早上那筆查到了」。早上那則拿掉之後它也跟著拿掉。
         """
-        message = payload if payload is not None else note
         return ExitOutcome(
             exited=exited,
             remaining=remaining,
-            notified=(_notify_if_enabled(config, notify, message)
-                      if message is not None else False),
+            notified=(_notify_if_enabled(config, notify, payload)
+                      if payload is not None else False),
             exit_code=0 if payload is None else 1,
             failure=failure,
             skipped=skipped,
@@ -1010,13 +1010,24 @@ def run_exit(
                              type(exc).__name__, exc)
         return outcome
 
-    if not is_trading_day(today):
-        logger.info("%s 非交易日，靜默結束", today)
-        return _quiet()
+    def _past_day_session():
+        """日盤收了沒有。收了就回傳當下時刻（寫進告警），還沒就回 `None`。"""
+        at = clk.now().time()
+        return at if at >= DAY_SESSION_CLOSE else None
+
+    def _too_late(record, at) -> ExitOutcome:
+        reason = f"{at.strftime('%H:%M:%S')} 才要平倉，日盤已收盤，未送單"
+        logger.error("%s", reason)
+        return _hand_over(build_exit_too_late_payload(record, at, today),
+                          record, remaining=record.lots, failure=reason)
 
     try:
         record = read_position(path=state_path)
     except StateCorrupted as exc:
+        if not is_trading_day(today):
+            # 非交易日不講：下一個交易日的兩班都會讀到同一個壞檔、照常告警。
+            logger.error("狀態檔異常（%s）；%s 非交易日，留給下一個交易日", exc, today)
+            return _quiet()
         # 讀不懂就不知道帳上有沒有部位。這時候送單可能平掉不存在的東西
         # （＝開出反向新倉），也可能什麼都不做而讓部位過夜。交給人。
         reason = f"狀態檔異常，未出場：{exc}"
@@ -1024,14 +1035,34 @@ def run_exit(
         return _finish(build_exit_state_broken_payload(reason, today),
                        remaining=None, failure=reason)
 
-    if record is None or record.trading_day != to_yyyymmdd(today):
-        logger.info("沒有今日的部位記錄，不做任何事")
+    if record is None:
+        logger.info("沒有部位記錄，不做任何事")
         return _quiet()
     if record.handed_over:
-        logger.info("今日部位已交給使用者手動平（告警已送出），不送單、不再告警")
+        logger.info("部位已交給使用者手動平（告警已送出），不送單、不再告警")
         return _quiet()
     if record.exited:
-        logger.info("今日部位已出場，不重複送單")
+        logger.info("部位已出場，不重複送單")
+        return _quiet()
+
+    if record.trading_day < to_yyyymmdd(today):
+        # **前一個交易日的部位沒有收掉**（2026-12-03，ADR-0008）。那天 13:40 沒跑、
+        # 這一班是過了半夜才開機補跑的，或是更晚的一班。不送單，講出來交給使用者——
+        # 跟隔天早上進場那班的提醒是同一則，誰先看到誰講，送到了就記成交給他（只發一次）。
+        # 原本這裡只看「今天」的記錄：日期一換就什麼都不做，要等隔天 08:44 才講。
+        reason = f"{record.trading_day} 的部位沒有收掉，未送單"
+        logger.error("%s", reason)
+        settled = record.last_trading_day < to_yyyymmdd(today)
+        return _hand_over(build_stale_position_payload(record, today), record,
+                          remaining=0 if settled else record.lots, failure=reason)
+
+    if record.trading_day > to_yyyymmdd(today):
+        # 比今天還晚的記錄只會來自調錯的電腦時鐘。不認得的東西不碰。
+        logger.error("部位記錄的日期 %s 比今天還晚，不做任何事", record.trading_day)
+        return _quiet()
+    if not is_trading_day(today):
+        # 今天的記錄不會出現在非交易日（進場那班不交易）；留著守門。
+        logger.info("%s 非交易日，靜默結束", today)
         return _quiet()
 
     if record.is_settlement_day(today):
@@ -1084,7 +1115,6 @@ def run_exit(
                                                      exit_seq=record.order_seq),
                           record, remaining=None, failure=reason)
 
-    resolved = False     # 早上那筆不確定，這一班查到了答案（照常了結後要回一句）
     if record.is_uncertain:
         # 走到這裡代表不確定的是**進場**那一筆（`uncertain_entry`）。
         # 舉手投降之前先問一次（ticket 09）——早上推播沒到不代表現在也查不到，
@@ -1113,12 +1143,10 @@ def run_exit(
             # 留著它等於讓檔案說謊：它說「不知道」，但我們已經知道了。
             logger.info("成交查詢確認早上未成交，今日無部位")
             clear_position(path=state_path)
-            return _finish(remaining=0, skipped=True,
-                           note=build_entry_resolved_payload(record, 0, today))
+            return _finish(remaining=0, skipped=True)
         logger.info("成交查詢補上了答案：早上成交 %d 口，照常出場", lots)
         record = replace(record, lots=lots, status=CONFIRMED, uncertain_stage="")
         write_position(record, path=state_path)
-        resolved = True
 
     if not config.auto_order_enabled:
         # 開關關著時進場不會寫記錄，所以「有記錄 + 開關關著」代表有人中途關掉了。
@@ -1140,6 +1168,12 @@ def run_exit(
     # 結算日在上面就回去了，走到這裡一定是一般交易日。
     attempts = EXIT_RETRY_ATTEMPTS
 
+    # 日盤收了就不送單（ADR-0008）。放在登入前：不送單就不必連線。
+    # 不確定的那筆在上面已經查過了，走到這裡口數是知道的，告警寫得出確切口數。
+    late = _past_day_session()
+    if late is not None:
+        return _too_late(record, late)
+
     # 登入放在重試迴圈**外面**：重試的是委託，不是身分驗證。
     # 早上不確定、剛查過成交的話這裡已經登入過，`login()` 會直接回來（2026-11-30 以前會失敗）。
     try:
@@ -1152,6 +1186,10 @@ def run_exit(
 
     result, last_error = None, None
     for attempt in range(1, attempts + 1):
+        # 每次送之前都看一次：送不出去的單隔 60 秒重試，13:43 開始的那一班，第三次就在收盤後。
+        late = _past_day_session()
+        if late is not None:
+            return _too_late(record, late)
         try:
             result = broker.place_order(request)
             break
@@ -1192,7 +1230,7 @@ def run_exit(
             last_error = exc
             logger.warning("第 %d/%d 次出場失敗：%s", attempt, attempts, exc)
             if attempt < attempts:
-                sleep(EXIT_RETRY_SECONDS)
+                clk.sleep(EXIT_RETRY_SECONDS)
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             logger.error("出場時發生非預期錯誤（%s）：%s", type(exc).__name__, exc)
@@ -1223,10 +1261,8 @@ def run_exit(
     #    它防的「早上那口在盤中被手動平掉」改由使用規則擋：盤中不要手動平 OS 的口數。
 
     # 例行出場不發 Discord——使用者要求每天只有一則訊息（早上那則訊號）。
-    # 唯一的例外是早上叫人「現在不要平，13:40 會先查」的那天：回一句查到了、平好了。
-    return _finish(remaining=0, exited=True,
-                   note=build_entry_resolved_payload(record, record.lots, today)
-                   if resolved else None)
+    # 早上不知道成交幾口、這一班查到了答案的那天也一樣（2026-12-03 起早上不再發告警）。
+    return _finish(remaining=0, exited=True)
 
 
 def run_account(broker, out=print) -> int:
@@ -1372,11 +1408,12 @@ def _run_stage(stage: str, config, broker, notify) -> int:
 
     # 日期與時刻**一起取**，而且只取這一次。分兩次呼叫的話，跨午夜那一瞬間
     # 會拿到互相矛盾的兩個值。日期與起跑時刻從這裡當參數傳進流程；
-    # 進場另外需要一個會走的時鐘（等到 08:45:05、重試到 entry_cutoff、等到 08:46 送單，ADR-0006、0007）。
+    # 兩班另外都需要一個會走的時鐘：進場要等到 08:45:05、重試到 entry_cutoff、等到 08:46 送單
+    # （ADR-0006、0007），出場每次送單前要看日盤收了沒有（ADR-0008）。
     started = datetime.now()
     today = started.date()
+    from broker.capital import SystemClock
     if stage == "entry":
-        from broker.capital import SystemClock
         outcome = run_entry(config, today=today, broker=broker, notify=notify,
                             now=started.time(),
                             wall_clock=SystemClock(),
@@ -1385,6 +1422,7 @@ def _run_stage(stage: str, config, broker, notify) -> int:
         logger.info("進場結束：訊號=%s exit_code=%s", outcome.signal, outcome.exit_code)
     else:
         outcome = run_exit(config, today=today, broker=broker, notify=notify,
+                           now=started.time(), wall_clock=SystemClock(),
                            state_path=STATE_PATH)
         logger.info("出場結束：已出場=%s 殘留=%s exit_code=%s",
                     outcome.exited, outcome.remaining, outcome.exit_code)

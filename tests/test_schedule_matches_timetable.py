@@ -84,9 +84,11 @@ def test_the_alert_names_the_window_the_entry_order_actually_goes_out_in():
     assert f"{main.ORDER_AT:%H:%M}～{cutoff:%H:%M}" in text, text
 
 
-def test_the_exit_time_the_entry_run_assumes_is_the_scheduled_one():
-    """早上那則「收不到成交回報」告訴使用者「13:40 會先查，現在不要平」；早班過了
-    `main._EXIT_TIME` 才重跑時則改講「現在去跑出場」。排程的出場時間改了而它沒跟著改，
-    那句話就會在出場那班還沒跑（或早就跑過）的時候說錯，叫人等一個不會來的查詢。
+def test_the_exit_run_is_scheduled_inside_the_day_session():
+    """出場那班只在日盤收盤（`main.DAY_SESSION_CLOSE`，13:45）前送單（ADR-0008）。
+    排程改到收盤之後的話，每天都會「日盤已收盤，沒有平倉」，把每一口都交給使用者手動平。
+    留至少 3 分鐘：送不出去的單隔 60 秒重試兩次。
     """
-    assert _scheduled_time("exit").time() == main._EXIT_TIME
+    exit_at = _scheduled_time("exit")
+    close = datetime.combine(exit_at.date(), main.DAY_SESSION_CLOSE)
+    assert close - exit_at >= timedelta(minutes=3), f"出場排在 {exit_at:%H:%M}，離收盤太近"
