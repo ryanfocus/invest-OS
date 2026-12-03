@@ -24,6 +24,7 @@ from broker import BUY, FillUnknown, MTX_CODE, OpenPrices, SELL
 from broker.fake import FakeBroker
 from conftest import (
     CONTRACTS,
+    EXIT_ON_TIME,
     ON_TIME,
     RecordingNotifier,
     make_config,
@@ -72,7 +73,7 @@ def _exit(*, query_result, record=None, **kw):
     notifier = RecordingNotifier()
     outcome = run_exit(
         make_config(auto_order_enabled=True),
-        today=D, broker=broker, notify=notifier, sleep=lambda _s: None,
+        today=D, broker=broker, notify=notifier, now=EXIT_ON_TIME, sleep=lambda _s: None,
         state_path=state_path(),
     )
     return outcome, notifier, broker
@@ -129,9 +130,11 @@ def test_a_query_that_finds_nothing_still_records_uncertain():
     assert record.lots is None
 
 
-def test_a_query_that_finds_nothing_still_alerts():
+def test_a_query_that_finds_nothing_leaves_it_to_the_exit_run_without_an_alert():
+    """早上不發告警（2026-12-03，ADR-0008）：這時候使用者什麼都不用做，出場那班會再查。"""
     _, notifier, _ = _entry(query_result=None)
-    assert "收不到成交回報" in notifier.text
+    assert len(notifier.sent) == 1, notifier.text      # 只有訊號
+    assert "收不到成交回報" not in notifier.text
 
 
 def test_a_query_that_finds_nothing_still_exits_with_an_error():
@@ -244,7 +247,7 @@ def test_the_switch_being_off_stops_the_query_touching_the_broker():
     notifier = RecordingNotifier()
     run_exit(
         make_config(auto_order_enabled=False),
-        today=D, broker=broker, notify=notifier, sleep=lambda _s: None,
+        today=D, broker=broker, notify=notifier, now=EXIT_ON_TIME, sleep=lambda _s: None,
         state_path=state_path(),
     )
     assert broker.query_calls == [], "開關關著卻仍然查詢＝碰了下單元件"
@@ -314,12 +317,12 @@ def test_a_full_exit_failure_cycle_does_not_double_up():
     first = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT_SEQ_999"),
                        query_result=None)          # 當場查也查不到
     run_exit(make_config(auto_order_enabled=True), today=D, broker=first,
-             notify=RecordingNotifier(), sleep=lambda _s: None, state_path=state_path())
+             notify=RecordingNotifier(), now=EXIT_ON_TIME, sleep=lambda _s: None, state_path=state_path())
     assert len(first.orders) == 1, "第一輪應該有送單"
 
     second = FakeBroker(query_result=2)
     run_exit(make_config(auto_order_enabled=True), today=D, broker=second,
-             notify=RecordingNotifier(), sleep=lambda _s: None, state_path=state_path())
+             notify=RecordingNotifier(), now=EXIT_ON_TIME, sleep=lambda _s: None, state_path=state_path())
     assert second.orders == [], "重跑不可以再送一次——帳上可能早就平掉了"
     assert read_position(path=state_path()).exited is False,         "沒有證據就不可以標成已了結"
 
@@ -423,7 +426,7 @@ def test_an_uncertain_entry_is_actually_closed_that_afternoon():
     _entry(query_result=None)
     broker = FakeBroker(query_result=2)
     run_exit(make_config(auto_order_enabled=True), today=D, broker=broker,
-             notify=RecordingNotifier(), sleep=lambda _s: None, state_path=state_path())
+             notify=RecordingNotifier(), now=EXIT_ON_TIME, sleep=lambda _s: None, state_path=state_path())
     assert [(o.side, o.lots) for o in broker.orders] == [(SELL, 2)]
 
 
@@ -483,12 +486,11 @@ def test_an_exploding_query_still_lets_the_afternoon_ask_for_help():
     assert "不確定持有幾口" in notifier.text
 
 
-def test_rerunning_the_entry_stage_does_not_misdescribe_an_uncertain_exit():
-    """13:40 之後重跑早班時，記錄上的不確定可能是**出場**那一筆。
-
-    「早上送出的委託仍未確認成交／方向：買進」那則訊息講的是進場單，
-    而實際不確定的是那筆**賣出**的出場單——商品、方向、委託全都指錯。
-    人照著它去券商 APP 查，會查一筆早就成交的單而以為沒事。
+def test_rerunning_the_entry_stage_does_not_treat_an_uncertain_exit_as_the_entry():
+    """13:40 之後重跑早班時，記錄上的不確定可能是**出場**那一筆。那筆由出場那班處理
+    （告警交給使用者），進場這一班沒有待辦的事——當成「早上的委託還不確定」的話，
+    這一班會以錯誤結束，而那句話講的是一筆早就成交的進場單。
+    （2026-12-03 以前這裡還會發一則同樣講錯的 Discord。）
 
     突變測試抓到：把這裡的 `uncertain_entry` 換回 `is_uncertain`，
     436 條測試全綠。
@@ -500,7 +502,7 @@ def test_rerunning_the_entry_stage_does_not_misdescribe_an_uncertain_exit():
     )
     broker = FakeBroker(script=[OPENS], contracts=CONTRACTS)
     notifier = RecordingNotifier()
-    run_entry(
+    outcome = run_entry(
         make_config(auto_order_enabled=True), today=D, broker=broker,
         now=ON_TIME,
         notify=notifier, sleep=lambda _s: None,
@@ -508,27 +510,25 @@ def test_rerunning_the_entry_stage_does_not_misdescribe_an_uncertain_exit():
         fetch_official=lambda day: None,
     )
     assert broker.orders == [], "今日已有記錄，不可以重複進場"
-    assert "早上送出的委託" not in notifier.text, "那是進場單的說法，這裡不確定的是出場單"
+    assert notifier.sent == []
+    assert outcome.exit_code == 0, "不確定的是出場單，進場這一班沒有待辦的事"
 
 
-def test_rerunning_the_entry_stage_still_flags_an_uncertain_entry():
-    """對照組：不確定的**確實是進場**那一筆時，仍然要講出來。
-
-    少了這條，上面那條可以靠「乾脆都不發」通過——而那會讓
-    「早上送了單卻不知道成交幾口」在重跑時變成靜默。
-    """
+def test_rerunning_the_entry_stage_with_an_uncertain_entry_ends_with_an_error():
+    """對照組：不確定的**確實是進場**那一筆時，這一天還沒結束——結束碼非 0。
+    不發訊息（2026-12-03，ADR-0008）：出場那班會再查，查不到才發告警。"""
     write_position(_uncertain_record(), path=state_path())
     broker = FakeBroker(script=[OPENS], contracts=CONTRACTS)
     notifier = RecordingNotifier()
-    run_entry(
+    outcome = run_entry(
         make_config(auto_order_enabled=True), today=D, broker=broker,
         now=ON_TIME,
         notify=notifier, sleep=lambda _s: None,
         state_path=state_path(), observations_path=observations_path(),
         fetch_official=lambda day: None,
     )
-    assert broker.orders == []
-    assert "早上送出的委託" in notifier.text
+    assert broker.orders == [] and notifier.sent == []
+    assert outcome.exit_code == 1
 
 
 def test_an_entry_lookup_that_contradicts_the_fills_already_seen_is_not_trusted():
@@ -556,7 +556,7 @@ def test_a_lookup_that_blows_up_on_exit_still_alerts():
     broker = _Exploding(order_error=FillUnknown("逾時", order_seq="EXIT_SEQ_1"))
     notifier = RecordingNotifier()
     outcome = run_exit(make_config(auto_order_enabled=True), today=D, broker=broker,
-                       notify=notifier, sleep=lambda _s: None, state_path=state_path())
+                       notify=notifier, now=EXIT_ON_TIME, sleep=lambda _s: None, state_path=state_path())
     assert outcome.exit_code == 1
     assert "委託口數減掉成交口數" in notifier.text
     assert len(broker.orders) == 1

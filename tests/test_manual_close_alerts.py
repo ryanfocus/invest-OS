@@ -5,9 +5,10 @@
 實際部位並自行平倉」這種話沒辦法照做：照 APP 全平會把使用者自己的部位與 PTS 的口數
 一起平掉。使用者的原話：「只要明確的寫要平幾口，手動處理就不會報錯」。
 
-另一個要守的是**時間順序**：早上「收不到成交回報」那則原本寫「下午不會自動平倉——
-需要你自己處理」，但 ticket 09 之後 13:40 會先用委託序號查，查到就照常平倉。
-照早上那則先手動平的話，13:40 會再平一次，開出一個反向新倉。
+另一個要守的是**誰平、什麼時候平**（2026-12-03，ADR-0008）：程式只在日盤（13:45 收盤前）
+送平倉單；其他時候發現 OS 的部位還沒平，一律不送單，發一則寫明口數的告警。
+程式有可能晚點自己平的話，告警就只能叫人「不要自己平，等程式」——他猜不到程式會不會、
+什麼時候動手，照 APP 先平了，程式再平一次就是反向新倉。
 """
 
 import io
@@ -18,7 +19,8 @@ import pytest
 
 from broker import BUY, MTX_CODE, SELL, FillUnknown, OpenPrices, OrderFailed
 from broker.fake import FakeBroker
-from conftest import CONTRACTS, ON_TIME, RecordingNotifier, make_config, observations_path, state_path
+from conftest import (CONTRACTS, EXIT_ON_TIME, ON_TIME, RecordingNotifier, make_config,
+                      observations_path, state_path)
 from main import run_entry, run_exit
 from state import UNCERTAIN, UNCERTAIN_ENTRY, PositionRecord, read_position, write_position
 
@@ -48,7 +50,8 @@ def _entry(broker, lots=2, now=ON_TIME, today=D, notifier=None):
     return notifier
 
 
-def _exit(broker, record=None, raw_state=None, auto=True, today=D, notifier=None):
+def _exit(broker, record=None, raw_state=None, auto=True, today=D, notifier=None,
+          now=EXIT_ON_TIME):
     if raw_state is not None:
         io.open(state_path(), "w", encoding="utf-8").write(raw_state)
     elif record is not None:
@@ -56,7 +59,7 @@ def _exit(broker, record=None, raw_state=None, auto=True, today=D, notifier=None
     notifier = notifier or RecordingNotifier()
     outcome = run_exit(
         make_config(auto_order_enabled=auto), today=today, broker=broker, notify=notifier,
-        sleep=lambda _s: None, state_path=state_path(),
+        now=now, sleep=lambda _s: None, state_path=state_path(),
     )
     return outcome, notifier
 
@@ -84,72 +87,59 @@ def _entry_broker(order_seq=ENTRY_SEQ, query_result=None):
     )
 
 
-# --- 早上：不要現在平，13:40 會先查 ---
+# --- 早上收不到成交回報：不發訊息，只寫 log；13:40 再查（2026-12-03）---
+#
+# 原本早上會發「❓ 已送出委託，但收不到成交回報」，內容是「現在不用處理，也不要自己平，
+# 13:40 會先查」——一則什麼都不用做的告警。13:40 查到並平倉時還要再回一則「✅ 早上那筆
+# 查到了」，只為了回應早上那則。兩則都拿掉：13:40 也查不到時才發告警，寫明要平幾口。
 
 
-def test_the_morning_alert_says_not_to_close_because_1340_looks_it_up_first():
-    text = _entry(_entry_broker()).text
-    assert "不要自己平" in text, text
-    assert ENTRY_SEQ in text and "13:40" in text, text
-    assert "需要你自己處理" not in text and "不會自動平倉" not in text, (
-        f"13:40 會查、查到就平；叫人先自己平，13:40 會再平一次：{text}")
+def test_the_morning_sends_only_the_signal_when_the_fill_is_unknown():
+    notifier = _entry(_entry_broker())
+    assert len(notifier.sent) == 1 and "訊號" in notifier.text, notifier.text
+    record = read_position(path=state_path())
+    assert record.uncertain_entry and record.order_seq == ENTRY_SEQ, "不發訊息，但要記下來給出場那班查"
 
 
-def test_the_morning_alert_without_an_order_number_still_says_to_wait_for_1340():
-    """沒有序號時 13:40 查不到，但它會發一則寫明怎麼算口數的告警——等那則，
-    兩則都叫人平的話，照做兩次就是反向新倉。"""
-    text = _entry(_entry_broker(order_seq="")).text
-    assert "不要自己平" in text, text
-    assert "沒有拿到委託序號" in text, text
-    assert "請人工確認帳戶實際部位" not in text, text
+def test_an_entry_rerun_with_an_unknown_fill_sends_nothing():
+    _entry(_entry_broker())
+    for now in (time(10, 0), time(14, 0)):
+        notifier = _entry(FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS), now=now)
+        assert notifier.sent == [], notifier.text
 
 
-def test_the_morning_alert_on_settlement_day_says_the_exchange_closes_it():
-    """結算日 13:40 不查也不送單，部位由交易所結算——不可以講「13:40 會先查」。"""
-    from broker import ContractInfo
-    contracts = {code: ContractInfo(code=c.code, last_trading_day=20260810,
-                                    order_code=c.order_code)
-                 for code, c in CONTRACTS.items()}
-    broker = FakeBroker(script=[LONG_OPENS], contracts=contracts,
-                        order_error=FillUnknown("逾時", order_seq=ENTRY_SEQ), query_result=None)
-    text = _entry(broker).text
-    assert "結算日" in text and "不必送任何委託" in text, text
-    assert "13:40 出場時會先用委託序號" not in text, text
-
-
-def test_what_the_morning_alert_promises_happens_at_1340():
-    """早上那則說「13:40 會先查，查到就照常平倉，並回一則確認」——照流程跑一次。"""
+def test_1340_closes_the_looked_up_lots_without_a_message():
     _entry(_entry_broker(query_result=None))
     broker = FakeBroker(query_result=2)
     outcome, notifier = _exit(broker)
     assert [(o.side, o.lots) for o in broker.orders] == [(SELL, 2)]
     assert outcome.exited and outcome.exit_code == 0
-    assert len(notifier.sent) == 1 and "✅" in notifier.text and "成交 2 口" in notifier.text
+    assert notifier.sent == [], notifier.text
 
 
-def test_the_1340_lookup_finding_no_fill_says_so():
-    """查到「沒有成交」也要回一句：早上那則叫人等，沉默分不出「沒事」與「出場沒跑」。"""
+def test_1340_finding_no_fill_says_nothing():
     _entry(_entry_broker(query_result=None))
-    outcome, notifier = _exit(FakeBroker(query_result=0))
-    assert "✅" in notifier.text and "沒有成交" in notifier.text, notifier.text
+    broker = FakeBroker(query_result=0)
+    outcome, notifier = _exit(broker)
+    assert broker.orders == [] and notifier.sent == [], notifier.text
     assert outcome.exit_code == 0
+    assert read_position(path=state_path()) is None
 
 
-def test_an_entry_rerun_after_1340_says_to_run_the_exit_now():
-    """重開機補跑的早班落在 13:40 之後：「13:40 會先查」已經不對了。"""
-    _entry(_entry_broker())
-    text = _entry(FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS), now=time(14, 0)).text
-    assert "已經過了 13:40" in text and "run_stage.cmd exit" in text, text
-    assert "13:40 出場時會先用委託序號" not in text, text
-
-
-def test_an_entry_rerun_after_the_hand_over_says_nothing_more():
-    """13:40 已經發了「請自行賣出 0～2 口」。重跑早班再叫人「不要自己平」，
-    就是叫人別照 13:40 那則做——部位留著過夜。"""
-    _entry(_entry_broker())
-    _exit(FakeBroker(query_result=None))
-    text = _entry(FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS), now=time(14, 0)).text
-    assert "收不到成交回報" not in text, text
+def test_on_settlement_day_the_exit_run_reports_the_unknown_fill():
+    """結算日出場那班不查也不送單，部位由交易所結算。早上不講了，那天的帳要靠這則去對。"""
+    from broker import ContractInfo
+    contracts = {code: ContractInfo(code=c.code, last_trading_day=20260810,
+                                    order_code=c.order_code)
+                 for code, c in CONTRACTS.items()}
+    morning = _entry(FakeBroker(script=[LONG_OPENS], contracts=contracts,
+                                order_error=FillUnknown("逾時", order_seq=ENTRY_SEQ),
+                                query_result=None))
+    assert len(morning.sent) == 1, morning.text
+    broker = FakeBroker()
+    _, notifier = _exit(broker)
+    assert broker.orders == []
+    assert "結算日" in notifier.text and "不知道" in notifier.text, notifier.text
 
 
 # --- 13:40：每一則要人動手的，都寫明買賣別與口數 ---
@@ -185,7 +175,7 @@ def test_switching_off_after_entry_names_the_lots_still_held():
     _, notifier = _exit(broker, _record(lots=2), auto=False)
     text = notifier.text
     assert broker.orders == []
-    assert "賣出 2 口 MTX08" in text, text
+    assert "賣出 2 口 MTX08" in text and ENTRY_SEQ in text, text
     assert "成交回報" not in text, f"口數是確定的，不是收不到回報：{text}"
     assert ONLY_THESE_LOTS in text, text
 
@@ -370,3 +360,122 @@ def test_a_leftover_position_on_a_settled_contract_needs_no_order():
     text = _entry(FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS)).text
     assert "沒有收掉" in text
     assert "不用送任何委託" in text and "請自行" not in text, text
+
+
+# --- 日盤收盤後才跑的出場：不送單，發一則告警（2026-12-03，ADR-0008）---
+#
+# 13:40 那班沒跑（電腦沒開），開機後排程補跑。原本補跑當下就送平倉單：13:45 前在日盤平掉、
+# 兩盤之間送不出去、15:00 後在夜盤平掉、過了半夜什麼都不做——使用者猜不到程式會不會、
+# 什麼時候動手。現在日盤收了就不送單，直接告訴他平幾口。
+
+
+def test_an_exit_after_the_day_session_sends_no_order_and_names_the_lots():
+    broker = FakeBroker()
+    outcome, notifier = _exit(broker, _record(lots=2), now=time(14, 0))
+    text = notifier.text
+    assert broker.orders == []
+    assert "賣出 2 口 MTX08" in text and ENTRY_SEQ in text, text
+    assert ONLY_THESE_LOTS in text and "這則只發一次" in text, text
+    assert outcome.exit_code == 1 and outcome.remaining == 2
+    assert read_position(path=state_path()).handed_over
+
+
+@pytest.mark.parametrize("now, sends", [(time(13, 44, 59), True), (time(13, 45), False)])
+def test_the_day_session_ends_at_1345(now, sends):
+    broker = FakeBroker()
+    _exit(broker, _record(lots=2), now=now)
+    assert bool(broker.orders) is sends
+
+
+def test_a_retry_that_would_go_out_after_the_close_is_not_sent():
+    """送不出去的單隔 60 秒重試。重試落在 13:45 之後就不送了，改發告警。"""
+    broker = FakeBroker(order_error=[OrderFailed("主機忙"), OrderFailed("主機忙")])
+    _, notifier = _exit(broker, _record(lots=2), now=time(13, 43, 30))
+    assert len(broker.orders) == 2, "第三次落在 13:45:30，不可以送"
+    assert "賣出 2 口 MTX08" in notifier.text, notifier.text
+
+
+@pytest.mark.parametrize("query_result, lots_text", [(2, "賣出 2 口"), (None, "0～2 口")],
+                         ids=["查到", "查不到"])
+def test_a_late_exit_with_an_unknown_entry_looks_it_up_first(query_result, lots_text):
+    broker = FakeBroker(query_result=query_result)
+    _, notifier = _exit(broker, _uncertain_entry(), now=time(14, 0))
+    assert broker.orders == []
+    assert len(broker.query_calls) == 1
+    assert lots_text in notifier.text and ENTRY_SEQ in notifier.text, notifier.text
+
+
+def test_a_late_exit_that_finds_no_fill_says_nothing():
+    broker = FakeBroker(query_result=0)
+    outcome, notifier = _exit(broker, _uncertain_entry(), now=time(14, 0))
+    assert broker.orders == [] and notifier.sent == [], notifier.text
+    assert outcome.exit_code == 0
+
+
+def test_a_rerun_after_the_late_exit_alert_sends_nothing():
+    _exit(FakeBroker(), _record(lots=2), now=time(14, 0))
+    again = FakeBroker()
+    outcome, notifier = _exit(again, now=time(14, 5))
+    assert again.orders == [] and notifier.sent == [], notifier.text
+    assert outcome.exit_code == 0
+
+
+def test_a_late_exit_alert_that_did_not_arrive_is_sent_again_without_trading():
+    _exit(FakeBroker(), _record(lots=2), now=time(14, 0), notifier=DiscordDown())
+    broker = FakeBroker()
+    _, notifier = _exit(broker, now=time(21, 0))
+    assert broker.orders == []
+    assert "賣出 2 口 MTX08" in notifier.text, notifier.text
+
+
+# --- 出場那班找到前一個交易日沒收掉的部位（2026-12-03，ADR-0008）---
+#
+# 原本出場那班只看「今天」的記錄：過了半夜才開機補跑的那一班什麼都不做，要等隔天 08:44
+# 的進場那班才講。日期換了不代表部位不在——現在出場那班看到就講，非交易日也一樣。
+
+SATURDAY = date(2026, 8, 8)
+
+
+@pytest.mark.parametrize("today", [D, SATURDAY], ids=["下一個交易日", "週末"])
+def test_the_exit_run_reports_a_leftover_position_without_trading(today):
+    write_position(_record(trading_day=20260807, lots=2), path=state_path())
+    broker = FakeBroker()
+    _, notifier = _exit(broker, today=today, now=time(1, 30))
+    assert broker.orders == []
+    assert "沒有收掉" in notifier.text and "賣出 2 口 MTX08" in notifier.text, notifier.text
+    assert ENTRY_SEQ in notifier.text, notifier.text
+
+
+def test_a_leftover_reported_by_the_exit_run_is_not_reported_again_in_the_morning():
+    write_position(_record(trading_day=20260807, lots=2), path=state_path())
+    _exit(FakeBroker(), today=SATURDAY, now=time(10, 0))
+    text = _entry(FakeBroker(script=[NO_TRADE_OPENS], contracts=CONTRACTS)).text
+    assert "沒有收掉" not in text, text
+
+
+def test_when_both_runs_start_together_on_a_trading_morning_only_one_alert_goes_out():
+    """電腦從前一天 13:40 前一直關到今天 08:44 以後：開機時補跑的出場那班與今天的進場那班
+    一起啟動，同時讀到同一筆沒收掉的部位。兩班都講就是兩則「只發一次」，照做兩次是反向新倉。
+    交易日 08:40 以後由進場那班講，出場那班不講。"""
+    write_position(_record(trading_day=20260807, lots=2), path=state_path())
+    _, exit_said = _exit(FakeBroker(), today=D, now=time(9, 0))
+    entry_said = _entry(FakeBroker(script=[NO_TRADE_OPENS], contracts=CONTRACTS))
+    alerts = [p for p in exit_said.sent + entry_said.sent if "沒有收掉" in p["content"]]
+    assert len(alerts) == 1, exit_said.text + entry_said.text
+
+
+def test_a_leftover_on_the_contracts_last_day_says_it_stops_trading_at_1330():
+    """合約今天最後交易：13:30 以後送單只會在下一個月份開新倉。"""
+    write_position(_record(trading_day=20260807, last_trading_day=20260810, lots=2),
+                   path=state_path())
+    _, notifier = _exit(FakeBroker(), today=D, now=time(1, 30))
+    assert "賣出 2 口 MTX08" in notifier.text and "13:30 停止交易" in notifier.text, notifier.text
+
+
+def test_an_unknown_exit_repeated_on_a_rerun_still_names_the_range():
+    """出場收不到回報的告警沒送到，重跑才再講——使用者手上沒有第一則，口數範圍一定要寫
+    （沒寫口數的告警不用動作，那幾口就會留著）。"""
+    broker = FakeBroker(order_error=FillUnknown("逾時", order_seq="EXIT0001"), query_result=None)
+    _exit(broker, _record(lots=2), notifier=DiscordDown())
+    _, second = _exit(FakeBroker())
+    assert "EXIT0001" in second.text and "0～2 口" in second.text, second.text

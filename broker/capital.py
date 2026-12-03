@@ -154,6 +154,8 @@ class _ReplyEvents:
         # 樂觀的預設值等於沒有這個檢查。
         self.connected: bool | None = None
         self.connect_error = ""
+        # 程式在收尾了（`CapitalBroker.close`）：之後的斷線是我們自己關的。
+        self.closing = False
 
     def OnReplyMessage(self, bstrUserID, bstrMessages):
         return -1
@@ -170,8 +172,11 @@ class _ReplyEvents:
             logger.info("回報連線已建立")
 
     def OnSolaceReplyDisconnect(self, bstrUserID, nErrorCode):
-        # 中途斷線與「從未連上」的後果一樣：收不到推播。
         self.connected = False
+        if self.closing:
+            logger.info("回報連線已關閉（程式收尾，代碼 %s）", nErrorCode)
+            return
+        # 中途斷線與「從未連上」的後果一樣：收不到推播。
         self.connect_error = f"回報連線中斷，代碼 {nErrorCode}"
         logger.error("%s", self.connect_error)
 
@@ -228,7 +233,7 @@ class _QuoteEvents:
 
 
 class SystemClock:
-    """正式環境給進場流程用的時鐘：牆上時間，與**會處理 COM 事件**的睡眠。
+    """正式環境給進出場流程用的時鐘：牆上時間，與**會處理 COM 事件**的睡眠。
 
     放在這裡而不是 `main`：broker 是群益元件唯一的出入口（SPEC 模組劃分），
     而「睡覺時要跑訊息幫浦」是 COM 的事。`main` 只知道它有 `now()` 與 `sleep()`。
@@ -390,6 +395,18 @@ class CapitalBroker:
         return f"代碼 {code}：{self._center.SKCenterLib_GetReturnCodeMessage(code)}"
 
     # --- 對外契約 ---
+
+    def close(self) -> None:
+        """這支程式用完 broker 了。之後的回報斷線記成正常關閉，不是錯誤。
+
+        群益元件在 Python 回收它的時候（`main()` 結束那一刻）斷開回報連線，送來
+        `OnSolaceReplyDisconnect` 代碼 3002（SK_SUBJECT_CONNECTION_DISCONNECT「斷線」）。
+        2026-12-03 以前沒有這一步，每班 log 的最後一行都是「[ERROR] 回報連線中斷，代碼 3002」
+        ——每天一行假的 ERROR，會讓人習慣忽略真的斷線。3002 本身分不出是誰關的，
+        所以要先講好。元件本身照舊交給 Python 回收：放掉的時機與順序跟以前完全一樣。
+        """
+        if self._reply_events is not None:
+            self._reply_events.closing = True
 
     def login(self) -> None:
         """**只做身分驗證**。失敗一律 raise LoginFailed（重試無用，要人處理）。

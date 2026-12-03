@@ -20,7 +20,8 @@ from datetime import date, datetime, timedelta
 import main
 import settings as settings_module
 from broker import SELL
-from notifiers.discord import build_stale_position_payload
+from notifiers.discord import (build_exit_failed_payload, build_exit_too_late_payload,
+                               build_stale_position_payload)
 from state import UNCERTAIN, UNCERTAIN_ENTRY, PositionRecord
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -84,9 +85,33 @@ def test_the_alert_names_the_window_the_entry_order_actually_goes_out_in():
     assert f"{main.ORDER_AT:%H:%M}～{cutoff:%H:%M}" in text, text
 
 
-def test_the_exit_time_the_entry_run_assumes_is_the_scheduled_one():
-    """早上那則「收不到成交回報」告訴使用者「13:40 會先查，現在不要平」；早班過了
-    `main._EXIT_TIME` 才重跑時則改講「現在去跑出場」。排程的出場時間改了而它沒跟著改，
-    那句話就會在出場那班還沒跑（或早就跑過）的時候說錯，叫人等一個不會來的查詢。
+def test_the_exit_run_is_scheduled_inside_the_day_session():
+    """出場那班只在日盤收盤（`main.DAY_SESSION_CLOSE`，13:45）前送單（ADR-0008）。
+    排程改到收盤之後的話，每天都會「日盤已收盤，沒有平倉」，把每一口都交給使用者手動平。
+    留至少 3 分鐘：送不出去的單隔 60 秒重試兩次。
     """
-    assert _scheduled_time("exit").time() == main._EXIT_TIME
+    exit_at = _scheduled_time("exit")
+    close = datetime.combine(exit_at.date(), main.DAY_SESSION_CLOSE)
+    assert close - exit_at >= timedelta(minutes=3), f"出場排在 {exit_at:%H:%M}，離收盤太近"
+
+
+def test_the_alerts_name_the_day_session_close_the_exit_run_uses():
+    """告警講的收盤時刻要跟 `main.DAY_SESSION_CLOSE` 一致（ADR-0008）。notifiers 不能 import main，
+    只能靠這條測試對齊。講錯的話，人會以為還來得及在日盤平，或以為程式還會自己平。"""
+    record = PositionRecord(
+        trading_day=20261201, product="TM0000AM", order_code="TM2612",
+        contract_month="202612", side=SELL, lots=1, requested_lots=1,
+        last_trading_day=20261216, order_seq="SEQ1",
+    )
+    close = f"{main.DAY_SESSION_CLOSE:%H:%M}"
+    day = date(2026, 12, 1)
+    for payload in (build_exit_too_late_payload(record, main.DAY_SESSION_CLOSE, day),
+                    build_exit_failed_payload(record, "拒絕", day)):
+        assert close in payload["content"], payload["content"]
+
+
+def test_leftovers_are_handed_to_the_entry_run_before_it_starts():
+    """交易日 `main.LEFTOVER_HANDOFF_AT` 以後，前一個交易日沒收掉的部位由進場那班講，
+    出場那班不講（ADR-0008）。這個時刻晚過進場起跑的話，開機時一起補跑的兩班會各發一則
+    「只發一次」。"""
+    assert main.LEFTOVER_HANDOFF_AT < _scheduled_entry_time().time()

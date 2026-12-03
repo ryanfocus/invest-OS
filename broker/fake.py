@@ -101,6 +101,11 @@ class FakeBroker:
         # 收到的委託，依序記錄。「一次都沒被呼叫」要斷言 `orders == []`——
         # 這是本系統唯一會動到錢的路徑，證明它沒被走過比證明它走對了更重要。
         self.orders: list = []
+        self.closed = False
+
+    def close(self) -> None:
+        """`main` 收尾時叫。真的 broker 靠它分辨收尾的斷線與中途的斷線。"""
+        self.closed = True
 
     def login(self) -> None:
         """可以叫第二次，與真的一致（出場查完成交、送單前會再叫一次，見 `CapitalBroker.login`）。"""
