@@ -47,12 +47,13 @@ def _record(**overrides) -> PositionRecord:
 
 def _run(record=None, cfg=None, broker=None, today=D, now=EXIT_ON_TIME, fills=None, order_error=None,
          raw_state=None):
+    if record is not None:
+        write_position(record, path=state_path())
     if raw_state is not None:
         # 讀不懂的狀態檔只能用寫壞的檔案做出來——`write_position` 會擋下
         # 所有違反不變量的記錄，正是它擋不住的東西（截斷、亂碼）才是這條路。
+        # 兩個都給：先正常寫入（留下備份），再把正式檔寫壞。
         io.open(state_path(), 'w', encoding='utf-8').write(raw_state)
-    elif record is not None:
-        write_position(record, path=state_path())
     broker = broker or FakeBroker(fills=fills, order_error=order_error)
     notifier = RecordingNotifier()
     outcome = run_exit(
@@ -560,7 +561,7 @@ def test_the_unknown_exit_message_never_prints_a_placeholder_for_missing_lots():
 # 出場那班的結局規則：**有東西要講 ⟺ 非零結束碼**
 # ─────────────────────────────────────────────────────────
 #
-# 所有出口都滿足這條規則（2026-08-23 量的時候 15 個，2026-12-03 ADR-0008 再補 6 列）。2026-08-23 架構檢視之前，
+# 所有出口都滿足這條規則（2026-08-23 量的時候 15 個，2026-12-03 ADR-0008 再補 6 列，2026-12-05 狀態檔備份再補 3 列）。2026-08-23 架構檢視之前，
 # 它在程式裡**沒有任何一處代表它**——`ExitOutcome` 被直接建了 12 次。
 # commit b6187c0／fd4bd04 兩次改動落在這裡不是巧合。
 #
@@ -612,6 +613,13 @@ def _exit_scenarios():
         ("重試拖過收盤",    dict(record=_record(), now=time(13, 43, 30),
                                 broker=FakeBroker(order_error=[OrderFailed("忙"), OrderFailed("忙")]))),
         ("非交易日狀態檔讀不懂", dict(raw_state='{"trading_day": 202608', today=date(2026, 8, 16))),
+        # 以下是 2026-12-05 新增的出口：狀態檔讀不懂，但備份還在。
+        ("狀態檔讀不懂（備份寫著要平）", dict(record=_record(), raw_state='{"trading_day": 202608')),
+        ("狀態檔讀不懂（備份寫著已出場）", dict(record=_record(exited=True, close_reason="EXIT"),
+                                             raw_state='{"trading_day": 202608')),
+        ("非交易日狀態檔讀不懂（備份寫著要平）", dict(record=_record(trading_day=20260814),
+                                                   raw_state='{"trading_day": 202608',
+                                                   today=date(2026, 8, 16))),
     ]
 
 
@@ -625,7 +633,7 @@ def test_saying_something_and_a_non_zero_exit_code_go_together(label):
     """**每一種結局都要滿足：發了訊息 ⟺ exit_code 非零。**
 
     下面那張表涵蓋 `run_exit` 的**每一個出口**——2026-08-23 用執行軌跡
-    實際量過，15 個全中；2026-12-03（ADR-0008）再補 6 個。
+    實際量過，15 個全中；2026-12-03（ADR-0008）再補 6 個，2026-12-05（狀態檔備份）再補 3 個。
 
     ⚠️ **沒有任何機制強迫它保持完整。** 加一種新結局時要自己來補一列，
     漏了不會變紅，只會靜靜地少測一個出口。這段原本寫「忘了同步這裡就會紅」，
