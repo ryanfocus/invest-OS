@@ -64,6 +64,7 @@ from state import (
 from notifiers.discord import (
     build_exit_blocked_payload,
     build_exit_failed_payload,
+    build_exit_record_lost_payload,
     build_exit_state_broken_payload,
     build_exit_switched_off_payload,
     build_exit_too_late_payload,
@@ -973,7 +974,7 @@ def run_exit(
         """**出場那班唯一的出口。**
 
         它代表一條規則：**有東西要講 ⟺ 非零結束碼**。
-        15 個出口全部滿足它，而在 2026-08-23 架構檢視之前，那條規則
+        每一個出口都滿足它（`tests/test_main_exit.py` 的情境表逐一列出），而在 2026-08-23 架構檢視之前，那條規則
         在程式裡沒有任何一處代表它——`ExitOutcome` 被直接建了 12 次，
         於是 `b6187c0`／`fd4bd04` 兩次改動都得挨個出口去對。
 
@@ -1031,30 +1032,34 @@ def run_exit(
     try:
         record = read_position(path=state_path)
     except StateCorrupted as exc:
-        if not is_trading_day(today):
-            # 非交易日不講：下一個交易日的兩班都會讀到同一個壞檔、照常告警。
-            logger.error("狀態檔異常（%s）；%s 非交易日，留給下一個交易日", exc, today)
-            return _quiet()
         # 讀不懂就**不送單**：正式檔壞了，就不確定備份還是不是現況，照它送單可能平掉
         # 不存在的東西（＝開出反向新倉）。交給人，用備份寫明要平幾口（2026-12-05）。
         reason = f"狀態檔異常，未出場：{exc}"
-        logger.error("%s", reason)
-        last = exc.last_good
-        if last is None:
+        last_good = exc.last_good
+        if last_good is None:
+            if not is_trading_day(today):
+                # 非交易日不講：下一個交易日的兩班都會讀到同一個壞檔、照常告警。
+                logger.error("%s；%s 非交易日，留給下一個交易日", reason, today)
+                return _quiet()
             # 連備份都沒有：只能叫人回電腦前翻 log（重跑會再發，記不下「已交給使用者」）。
-            return _finish(build_exit_state_broken_payload(reason, today),
+            logger.error("%s", reason)
+            return _finish(build_exit_record_lost_payload(reason, today),
                            remaining=None, failure=reason)
-        if last.exited or last.handed_over:
+        logger.error("%s", reason)
+        if last_good.exited or last_good.handed_over:
             # 沒有要平的。用備份把狀態檔修好，明天早上的進場那班才不會又讀不懂、停手一天。
             logger.info("備份寫著沒有要平的部位，用它修好狀態檔")
             try:
-                write_position(last, path=state_path)
+                write_position(last_good, path=state_path)
             except Exception as write_exc:  # noqa: BLE001
                 logger.error("狀態檔修不好（%s）：%s", type(write_exc).__name__, write_exc)
             return _quiet()
         # 送到了就照備份寫回、記成交給使用者：狀態檔順便修好，重跑也不會再叫人平一次。
-        return _hand_over(build_exit_state_broken_payload(reason, today, last_good=last), last,
-                          remaining=0 if last.has_been_settled(today) else last.lots,
+        # 備份是前一個交易日的、而且已過 08:40，也由這一班講——不同於下面 1b 的交接
+        # （ADR-0008）：進場那班讀到壞檔不看備份，只發不帶口數的「狀態檔讀不懂」，
+        # 不會有兩則「只發一次」。非交易日也講，跟檔案正常時的「前一個交易日沒收掉」一樣。
+        return _hand_over(build_exit_state_broken_payload(last_good, reason, today), last_good,
+                          remaining=0 if last_good.settles_by(today) else last_good.lots,
                           failure=reason)
 
     if record is None:

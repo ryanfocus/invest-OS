@@ -249,12 +249,27 @@ def test_a_broken_state_file_with_an_unknown_fill_names_the_order_and_the_range(
     assert ENTRY_SEQ in text and "0～2 口" in text and "賣出" in text, text
 
 
-def test_a_broken_state_file_whose_contract_has_settled_asks_for_no_order():
-    """備份裡的合約已經結算：交易所已經平掉了，叫人送單只會在下一個月份開新倉。"""
-    _, notifier = _exit(FakeBroker(), _record(trading_day=20260807, last_trading_day=20260807),
+@pytest.mark.parametrize("trading_day, last_trading_day", [
+    (20260807, 20260807),     # 前一個交易日就結算了
+    (20260810, 20260810),     # 今天結算：13:30 停止交易，OS 結算日本來就不送出場單
+], ids=["已經結算", "今天結算"])
+def test_a_broken_state_file_whose_contract_settles_asks_for_no_order(trading_day,
+                                                                       last_trading_day):
+    """備份裡的合約已經或今天結算：由交易所以結算價了結，叫人送單只會被拒、或在下一個月份開新倉。"""
+    _, notifier = _exit(FakeBroker(), _record(trading_day=trading_day,
+                                              last_trading_day=last_trading_day),
                         raw_state="{ 手改打錯")
     text = notifier.text
     assert "不用送任何委託" in text and "請自行送出" not in text, text
+
+
+def test_a_broken_state_file_at_the_weekend_still_names_the_lots():
+    """週五 13:40 沒跑、週末才開機：檔案正常時「前一個交易日沒收掉」週末就講，壞了也一樣。"""
+    broker = FakeBroker()
+    _, notifier = _exit(broker, _record(trading_day=20260814, lots=2), raw_state="{ 手改打錯",
+                        today=date(2026, 8, 16))
+    assert broker.orders == []
+    assert "賣出 2 口 MTX08" in notifier.text, notifier.text
 
 
 def test_without_a_last_good_record_the_alert_points_to_the_log_lines():

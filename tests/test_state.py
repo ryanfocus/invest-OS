@@ -265,6 +265,40 @@ def test_a_backup_that_cannot_be_written_does_not_fail_the_write(tmp_path, monke
     assert read_position(path=str(path)) == RECORD
 
 
+def test_a_backup_that_cannot_be_updated_is_not_left_behind_stale(tmp_path, monkeypatch):
+    """寫不進去的話，舊備份就不是最後的狀態了。留著它，正式檔壞掉時會拿舊的部位叫人平
+    （或拿一筆舊的「已出場」把今天的部位蓋掉）——寧可沒有備份。"""
+    import os
+    from dataclasses import replace
+
+    path = tmp_path / "position.json"
+    write_position(RECORD, path=str(path))
+    real_replace = os.replace
+
+    def _replace(src, dst):
+        if str(dst).endswith(".backup.json"):
+            raise OSError("模擬備份寫不進去")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _replace)
+    write_position(replace(RECORD, exited=True, close_reason=BY_EXIT), path=str(path))
+    path.write_text("{ 手改打錯", encoding="utf-8")
+    with pytest.raises(StateCorrupted) as caught:
+        read_position(path=str(path))
+    assert caught.value.last_good is None
+
+
+def test_a_backup_that_cannot_be_opened_still_reports_the_unreadable_file(tmp_path):
+    """備份打不開（被鎖住、權限）時，拋出去的仍是「讀不懂」，不是別的例外——
+    別的例外逃出去，進場那班連訊號都發不出來，出場那班一則告警都不發。"""
+    path = tmp_path / "position.json"
+    path.write_text("{ 手改打錯", encoding="utf-8")
+    (tmp_path / "position.backup.json").mkdir()          # 打得開才怪
+    with pytest.raises(StateCorrupted) as caught:
+        read_position(path=str(path))
+    assert caught.value.last_good is None
+
+
 def test_a_file_that_still_has_the_retired_position_type_reads_fine(tmp_path):
     """**拿掉欄位不可以讓隔天「狀態檔讀不懂」。**
 

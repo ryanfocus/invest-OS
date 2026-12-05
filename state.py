@@ -206,6 +206,11 @@ class PositionRecord:
         from broker import to_yyyymmdd
         return self.last_trading_day < to_yyyymmdd(day)
 
+    def settles_by(self, day) -> bool:
+        """合約在 `day` 當天或更早結算：OS 不送出場單（結算日本來就不送），由交易所了結。"""
+        from broker import to_yyyymmdd
+        return self.last_trading_day <= to_yyyymmdd(day)
+
     @property
     def uncertain_entry(self) -> bool:
         """不確定的是**早上那筆進場單**——查得到就能自動復原、照常平倉。"""
@@ -261,16 +266,23 @@ def read_position(path: str = STATE_PATH) -> PositionRecord | None:
     使用者手動刪掉正式檔也是這個意思。
     """
     try:
-        return _parse(path)
+        return _read_record(path)
     except StateCorrupted as exc:
-        try:
-            exc.last_good = _parse(_backup_path(path))
-        except StateCorrupted as backup_exc:
-            logger.error("備份也讀不懂：%s", backup_exc)
+        exc.last_good = _read_backup(path)
         raise
 
 
-def _parse(path: str) -> PositionRecord | None:
+def _read_backup(path: str) -> PositionRecord | None:
+    """備份讀不出來就當作沒有，**什麼例外都不往外拋**：打不開的備份（被鎖住、權限）逃出
+    `read_position` 的話，進場那班連訊號都發不出來，出場那班一則告警都不發。"""
+    try:
+        return _read_record(_backup_path(path))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("狀態檔的備份也讀不出來（%s）：%s", type(exc).__name__, exc)
+        return None
+
+
+def _read_record(path: str) -> PositionRecord | None:
     if not os.path.exists(path):
         return None
 
@@ -374,17 +386,24 @@ def position_line(record: PositionRecord) -> str:
 def write_position(record: PositionRecord, path: str = STATE_PATH) -> None:
     """原子寫入，寫成功之後再寫一份備份（見模組說明第 4 點）。
 
-    備份寫不進去不往外拋：正式檔已經寫好了，這一班照常；只是正式檔哪天壞掉時，
-    告警會用上一次的備份。
+    備份寫不進去不往外拋：正式檔已經寫好了，這一班照常。但舊備份要刪掉——它已經不是
+    最後的狀態，留著的話，正式檔壞掉時會拿舊的部位叫人平，或拿一筆舊的「已出場」把
+    今天的部位蓋掉。寧可沒有備份（告警退回叫人翻 log）。
     """
     text = json.dumps(asdict(record), ensure_ascii=False, indent=2)
     _write_atomically(path, text)
     # ⚠️ 狀態檔與備份都讀不懂時，告警叫人照這一行平倉（見 `position_line`）。
     logger.info("狀態檔已更新。%s", position_line(record))
+    backup = _backup_path(path)
     try:
-        _write_atomically(_backup_path(path), text)
+        _write_atomically(backup, text)
     except Exception as exc:  # noqa: BLE001
-        logger.error("狀態檔的備份寫不進去（%s）：%s", type(exc).__name__, exc)
+        logger.error("狀態檔的備份寫不進去（%s）：%s——刪掉舊備份", type(exc).__name__, exc)
+        try:
+            if os.path.exists(backup):
+                os.remove(backup)
+        except OSError as remove_exc:
+            logger.error("舊備份刪不掉（%s）：%s", type(remove_exc).__name__, remove_exc)
 
 
 def _write_atomically(path: str, text: str) -> None:
