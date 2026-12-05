@@ -52,10 +52,11 @@ def _entry(broker, lots=2, now=ON_TIME, today=D, notifier=None):
 
 def _exit(broker, record=None, raw_state=None, auto=True, today=D, notifier=None,
           now=EXIT_ON_TIME):
-    if raw_state is not None:
-        io.open(state_path(), "w", encoding="utf-8").write(raw_state)
-    elif record is not None:
+    if record is not None:
         write_position(record, path=state_path())
+    if raw_state is not None:
+        # 兩個都給：先正常寫入（留下備份），再把正式檔寫壞。
+        io.open(state_path(), "w", encoding="utf-8").write(raw_state)
     notifier = notifier or RecordingNotifier()
     outcome = run_exit(
         make_config(auto_order_enabled=auto), today=today, broker=broker, notify=notifier,
@@ -203,12 +204,68 @@ def test_an_exit_without_an_order_number_does_not_borrow_the_entrys():
         assert ENTRY_SEQ not in text and "沒有拿到委託序號" in text, text
 
 
-def test_a_broken_state_file_points_to_the_log_lines_that_hold_the_lots():
+def test_a_broken_state_file_names_the_lots_from_the_last_good_record():
+    """狀態檔壞了（手改打錯、磁碟出錯）：不送單，照最後一次寫成功的記錄講要平幾口。
+    原本叫人到電腦的 `logs\\` 找——盤中碰不到電腦，而且沒寫口數的告警照規則不用動作，
+    部位就這樣過夜（2026-12-05）。"""
+    broker = FakeBroker()
+    outcome, notifier = _exit(broker, _record(lots=2), raw_state="{ 手改打錯")
+    text = notifier.text
+    assert broker.orders == []
+    assert "賣出 2 口 MTX08" in text and ENTRY_SEQ in text and ONLY_THESE_LOTS in text, text
+    assert "logs\\" not in text, text
+    assert outcome.exit_code == 1
+
+
+def test_a_broken_state_file_alert_goes_out_only_once():
+    """送到了就照備份寫回、記成交給使用者：狀態檔順便修好。再叫他平一次，照做就是反向新倉。"""
+    _exit(FakeBroker(), _record(lots=2), raw_state="{ 手改打錯")
+    broker = FakeBroker()
+    _, again = _exit(broker)
+    assert broker.orders == [] and again.sent == [], again.text
+    assert read_position(path=state_path()).handed_over
+
+
+def test_a_broken_state_file_alert_that_did_not_arrive_is_sent_again():
+    _exit(FakeBroker(), _record(lots=2), raw_state="{ 手改打錯", notifier=DiscordDown())
+    _, again = _exit(FakeBroker())
+    assert "賣出 2 口 MTX08" in again.text, again.text
+
+
+def test_a_broken_state_file_with_nothing_to_close_is_repaired_without_a_message():
+    """備份寫著已出場：沒有要平的，不講。用備份修好狀態檔——不修的話，之後每天早上的
+    進場那班都讀不懂、停手。"""
+    outcome, notifier = _exit(FakeBroker(), _record(exited=True, close_reason="EXIT"),
+                              raw_state="{ 手改打錯")
+    assert notifier.sent == [] and outcome.exit_code == 0, notifier.text
+    broker = FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS)
+    _entry(broker, today=NEXT_DAY)
+    assert len(broker.orders) == 1, "隔天早上照常進場"
+
+
+def test_a_broken_state_file_with_an_unknown_fill_names_the_order_and_the_range():
+    _, notifier = _exit(FakeBroker(), _uncertain_entry(requested_lots=2), raw_state="{ 手改打錯")
+    text = notifier.text
+    assert ENTRY_SEQ in text and "0～2 口" in text and "賣出" in text, text
+
+
+def test_a_broken_state_file_whose_contract_has_settled_asks_for_no_order():
+    """備份裡的合約已經結算：交易所已經平掉了，叫人送單只會在下一個月份開新倉。"""
+    _, notifier = _exit(FakeBroker(), _record(trading_day=20260807, last_trading_day=20260807),
+                        raw_state="{ 手改打錯")
+    text = notifier.text
+    assert "不用送任何委託" in text and "請自行送出" not in text, text
+
+
+def test_without_a_last_good_record_the_alert_points_to_the_log_lines():
+    """連備份都沒有（從沒寫成功過、或備份也壞了）時，log 是唯一還在的記錄。"""
     _, notifier = _exit(FakeBroker(), raw_state="{ 寫到一半")
     text = notifier.text
     assert "logs\\exit-20260810.log" in text and "logs\\entry-20260810.log" in text, text
     assert "OS 部位：" in text, text
     assert ONLY_THESE_LOTS in text, text
+    # 那一行寫著最後交易日：已經結算的合約照那一行送單，會在下一個月份開新倉。
+    assert "最後交易日」是 20260810 或更早" in text, text
 
 
 @pytest.mark.parametrize("broker, record", [
@@ -263,8 +320,6 @@ def test_the_log_line_names_the_last_trading_day(caplog):
     caplog.set_level(logging.INFO)
     _entry(FakeBroker(script=[LONG_OPENS], contracts=CONTRACTS))
     assert "最後交易日 20260819" in _last_position_line(caplog)
-    _, notifier = _exit(FakeBroker(), raw_state="{ 寫到一半")
-    assert "最後交易日」是 20260810 或更早" in notifier.text, notifier.text
 
 
 def test_the_log_names_the_order_to_look_up_when_the_entry_is_uncertain(caplog):

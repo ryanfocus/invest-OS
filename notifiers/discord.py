@@ -115,8 +115,8 @@ def build_entry_state_broken_payload(reason: str, trading_date: date, *,
     本來就不會下單的日子（開關關著、訊號不動作）更不該說「下單失敗」，但仍然要講：
     壞掉的檔案可能藏著前一天沒平的部位，而早上的「沒有收掉」提醒也因此發不出來。
 
-    不叫人現在做任何事：13:40 出場那班會讀到同一個壞檔，那一則
-    （`build_exit_state_broken_payload`）寫明怎麼找 OS 原本的部位。
+    不叫人現在做任何事：13:40 出場那班會讀到同一個壞檔，照備份判斷有沒有要平的——
+    有就發一則寫明口數（`build_exit_state_broken_payload`），沒有就修好狀態檔、不講。
     """
     did = ("今天的訊號有方向，但**沒有下單**——不知道帳上有沒有 OS 的部位，"
            "下單可能變成加倉或反向新倉。" if would_order
@@ -127,8 +127,8 @@ def build_entry_state_broken_payload(reason: str, trading_date: date, *,
         f"原因：{reason}",
         "",
         did,
-        "現在不用在券商 APP 做任何事。13:40 出場那班也會讀不到，屆時會再發一則，"
-        "寫明怎麼找出 OS 原本記的部位。",
+        "現在不用在券商 APP 做任何事。13:40 出場那班會再看一次："
+        "OS 有部位要平的話，會發一則寫明口數的告警。",
     ]
     return {"content": "\n".join(lines)}
 
@@ -174,6 +174,24 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
        沒送出去的部位——不記的話，沒成交的日子每天早上都會再叫人平一次。
        兩個地方會發（2026-12-03，ADR-0008）：過了半夜才補跑的出場那班（交易日 08:40 以前、
        或非交易日），以及隔天早上的進場那班——同一則，送到了誰都不會再發。
+    """
+    lines = [
+        f"{trading_date.strftime('%Y/%m/%d')} OS",
+        "⚠️ **前一個交易日的部位沒有收掉**",
+        "",
+        *_unattended_position_lines(
+            record, trading_date,
+            "那天 13:40 OS 沒有平倉，也沒有成功發出告警叫你處理"
+            "（例如電腦沒開、程式中途結束、Discord 沒送出去），所以它很可能還在帳上。"),
+        "",
+        "這則只發一次，程式不會再處理這幾口；OS 之後照常交易，不會動到它。",
+    ]
+    return {"content": "\n".join(lines)}
+
+
+def _unattended_position_lines(record, trading_date: date, why: str) -> list[str]:
+    """一筆沒人管的 OS 部位：是什麼、要送什麼單；`why` 講它為什麼沒人管。
+
     ⚠️ **合約已經結算就不叫人送單**：交易所已經平掉了，送單只會在下一個月份開新倉。
     """
     day = str(record.trading_day)
@@ -200,32 +218,14 @@ def build_stale_position_payload(record, trading_date: date) -> dict:
                 + (f"（早上進場的委託序號 {record.order_seq}）" if record.order_seq else ""))
         action = f"請自行送出：**{close} {record.lots} 口 {record.order_code}**（{record.contract_month}）。"
 
-    lines = [
-        f"{trading_date.strftime('%Y/%m/%d')} OS",
-        "⚠️ **前一個交易日的部位沒有收掉**",
-        "",
-        what,
-        "",
-    ]
     if record.has_been_settled(trading_date):
-        lines.append(f"這個合約 {record.last_trading_day} 已經結算，部位由交易所以結算價平掉了，"
-                     "**不用送任何委託**。")
-    else:
-        lines += [
-            "那天 13:40 OS 沒有平倉，也沒有成功發出告警叫你處理"
-            "（例如電腦沒開、程式中途結束、Discord 沒送出去），所以它很可能還在帳上。",
-            action,
-            _ONLY_THESE_LOTS,
-            "如果其實已經處理過了，就什麼都不用做。",
-        ]
-        if record.is_settlement_day(trading_date):
-            lines.append(f"⚠️ 今天是這個合約的最後交易日，13:30 停止交易；過了 13:30 就由交易所"
-                         "以結算價平掉，不用送單。")
-    lines += [
-        "",
-        "這則只發一次，程式不會再處理這幾口；OS 之後照常交易，不會動到它。",
-    ]
-    return {"content": "\n".join(lines)}
+        return [what, "", f"這個合約 {record.last_trading_day} 已經結算，部位由交易所以結算價平掉了，"
+                          "**不用送任何委託**。"]
+    lines = [what, "", why, action, _ONLY_THESE_LOTS, "如果其實已經處理過了，就什麼都不用做。"]
+    if record.is_settlement_day(trading_date):
+        lines.append(f"⚠️ 今天是這個合約的最後交易日，13:30 停止交易；過了 13:30 就由交易所"
+                     "以結算價平掉，不用送單。")
+    return lines
 
 
 def build_entry_too_late_payload(signal: str, decided_at, cutoff, trading_date: date) -> dict:
@@ -565,12 +565,17 @@ def build_observation_damaged_payload(path: str, damaged) -> dict:
     return {"content": "\n".join(lines)}
 
 
-def build_exit_state_broken_payload(reason: str, trading_date: date) -> dict:
+def build_exit_state_broken_payload(reason: str, trading_date: date, *, last_good=None) -> dict:
     """出場時狀態檔讀不懂。
 
     刻意不共用「今日無訊號」那則——那句話在 13:40 出現只會讓人以為今天沒事，
     而真相是「可能有部位，但我讀不到記錄」。
 
+    `last_good`：備份裡最後一次寫成功的記錄（2026-12-05 起）。有它就直接寫明要平幾口，
+    跟其他要人平倉的告警一樣；送到之後呼叫端記成交給使用者，所以只發一次。
+    原本一律叫人到電腦的 `logs\\` 找——盤中碰不到電腦，而且沒寫口數的告警照規則不用動作。
+
+    以下是連備份都沒有時（從沒寫成功過、或備份也壞了）的寫法，log 是唯一還在的記錄。
     口數從 log 找：每次寫狀態檔都會記一行「OS 部位：」，直接寫著要送的單
     （`state.position_line`）。不叫人「確認帳戶」：APP 上的淨部位混著使用者自己
     與 PTS 的口數，看不出哪幾口是 OS 的（2026-11-15）。
@@ -580,6 +585,21 @@ def build_exit_state_broken_payload(reason: str, trading_date: date) -> dict:
     ⚠️ 那一行寫著合約的最後交易日：今天就是（或已過）最後交易日時，合約已經或即將由交易所
        結算，照那一行送單只會在下一個月份開新倉（2026-11-15 安全審查）。
     """
+    if last_good is not None:
+        lines = [
+            f"{trading_date.strftime('%Y/%m/%d')} OS",
+            "🚨 **狀態檔讀不懂，OS 沒有平倉**",
+            f"原因：{reason}",
+            "",
+            "最後一次記下的 OS 部位（備份）：",
+            *_unattended_position_lines(
+                last_good, trading_date,
+                "狀態檔讀不懂時程式不送單（不確定備份還是不是現況），所以它很可能還在帳上。"),
+            "",
+            _HANDED_OVER,
+        ]
+        return {"content": "\n".join(lines)}
+
     day = trading_date.strftime("%Y%m%d")
     lines = [
         f"{trading_date.strftime('%Y/%m/%d')} OS",

@@ -918,6 +918,9 @@ class ExitOutcome:
     | 日盤收盤後才要平，交給使用者 | False | 全部 | 1 |
     | 前一個交易日沒收掉，交給使用者 | False | 全部（不確定時 None；合約已結算 0） | 1 |
     | 前一個交易日沒收掉，交給當天進場那班講 | False | 0 | 0 |
+    | 狀態檔讀不懂，照備份交給使用者 | False | 全部（不確定時 None；合約已結算 0） | 1 |
+    | 狀態檔讀不懂，備份寫著沒有要平的（修好檔案） | False | 0 | 0 |
+    | 狀態檔讀不懂，連備份都沒有 | False | None | 1 |
     | 不確定，拒絕出場 | False | 不知道（None） | 1 |
 
     `exited` 只有**全部平掉**才是 True。部分成交不算——標成 True 的話，
@@ -1032,12 +1035,27 @@ def run_exit(
             # 非交易日不講：下一個交易日的兩班都會讀到同一個壞檔、照常告警。
             logger.error("狀態檔異常（%s）；%s 非交易日，留給下一個交易日", exc, today)
             return _quiet()
-        # 讀不懂就不知道帳上有沒有部位。這時候送單可能平掉不存在的東西
-        # （＝開出反向新倉），也可能什麼都不做而讓部位過夜。交給人。
+        # 讀不懂就**不送單**：正式檔壞了，就不確定備份還是不是現況，照它送單可能平掉
+        # 不存在的東西（＝開出反向新倉）。交給人，用備份寫明要平幾口（2026-12-05）。
         reason = f"狀態檔異常，未出場：{exc}"
         logger.error("%s", reason)
-        return _finish(build_exit_state_broken_payload(reason, today),
-                       remaining=None, failure=reason)
+        last = exc.last_good
+        if last is None:
+            # 連備份都沒有：只能叫人回電腦前翻 log（重跑會再發，記不下「已交給使用者」）。
+            return _finish(build_exit_state_broken_payload(reason, today),
+                           remaining=None, failure=reason)
+        if last.exited or last.handed_over:
+            # 沒有要平的。用備份把狀態檔修好，明天早上的進場那班才不會又讀不懂、停手一天。
+            logger.info("備份寫著沒有要平的部位，用它修好狀態檔")
+            try:
+                write_position(last, path=state_path)
+            except Exception as write_exc:  # noqa: BLE001
+                logger.error("狀態檔修不好（%s）：%s", type(write_exc).__name__, write_exc)
+            return _quiet()
+        # 送到了就照備份寫回、記成交給使用者：狀態檔順便修好，重跑也不會再叫人平一次。
+        return _hand_over(build_exit_state_broken_payload(reason, today, last_good=last), last,
+                          remaining=0 if last.has_been_settled(today) else last.lots,
+                          failure=reason)
 
     if record is None:
         logger.info("沒有部位記錄，不做任何事")

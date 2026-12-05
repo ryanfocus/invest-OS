@@ -11,6 +11,10 @@
 3. **讀不懂就拋例外，絕不回 None。** 「確實沒有部位」與「檔案壞了」若混為一談，
    出場那一班會以為今天沒進場而什麼都不做，帳上的部位就這樣進夜盤——
    這是本系統最貴的失效模式（見 ticket 05）。
+4. **每次寫入都另存一份備份**（`position.backup.json`，2026-12-05）。正式檔讀不懂時
+   （手改打錯、磁碟出錯），例外帶著備份裡最後一次寫成功的記錄（`StateCorrupted.last_good`），
+   出場那班才能在告警裡寫明要平幾口——盤中使用者碰不到電腦，叫他去翻 log 等於沒講。
+   備份只拿來講話，不拿來下單：正式檔壞了，就不確定備份還是不是現況。
 """
 
 from __future__ import annotations
@@ -29,7 +33,12 @@ STATE_PATH = os.path.join(_ROOT, "state", "position.json")
 
 
 class StateCorrupted(Exception):
-    """狀態檔存在但讀不懂。**不可以當成「沒有部位」處理。**"""
+    """狀態檔存在但讀不懂。**不可以當成「沒有部位」處理。**
+
+    `last_good`：備份裡最後一次寫成功的記錄；沒有備份、或備份也讀不懂時是 `None`。
+    """
+
+    last_good: PositionRecord | None = None
 
 
 # 部位記錄的可信度。
@@ -240,8 +249,28 @@ _RETIRED_FIELDS = frozenset({
 })
 
 
+def _backup_path(path: str) -> str:
+    return os.path.splitext(path)[0] + ".backup.json"
+
+
 def read_position(path: str = STATE_PATH) -> PositionRecord | None:
-    """讀出狀態檔。檔案不存在回 `None`，讀不懂則拋 `StateCorrupted`。"""
+    """讀出狀態檔。檔案不存在回 `None`，讀不懂則拋 `StateCorrupted`，
+    並附上備份裡最後一次寫成功的記錄（`last_good`）。
+
+    正式檔不存在就是沒有部位，不看備份：`clear_position` 兩份一起刪，
+    使用者手動刪掉正式檔也是這個意思。
+    """
+    try:
+        return _parse(path)
+    except StateCorrupted as exc:
+        try:
+            exc.last_good = _parse(_backup_path(path))
+        except StateCorrupted as backup_exc:
+            logger.error("備份也讀不懂：%s", backup_exc)
+        raise
+
+
+def _parse(path: str) -> PositionRecord | None:
     if not os.path.exists(path):
         return None
 
@@ -295,14 +324,17 @@ def clear_position(path: str = STATE_PATH) -> None:
     會用到它的只有一種情況：早上記成「不確定」，下午查詢確認**確實 0 口**。
     留著那筆不確定的記錄等於讓檔案說謊——它說「不知道」，但我們已經知道了。
 
-    檔案本來就不存在時什麼都不做。
+    檔案本來就不存在時什麼都不做。備份一起刪：留著的話，之後正式檔壞掉時
+    會拿一筆已經不存在的部位叫人平。
     """
     if os.path.exists(path):
         os.remove(path)
         logger.info("狀態檔已清除。%s", NO_POSITION_LINE)
+    if os.path.exists(_backup_path(path)):
+        os.remove(_backup_path(path))
 
 
-# ⚠️ **「OS 部位：」這幾個字是告警的一部分，不要改。** 狀態檔讀不懂時，
+# ⚠️ **「OS 部位：」這幾個字是告警的一部分，不要改。** 狀態檔與備份都讀不懂時，
 #    出場那則告警叫人到 log 找最後一行「OS 部位：」，照那一行寫的平倉
 #    （`notifiers.discord.build_exit_state_broken_payload`）。
 NO_POSITION_LINE = "OS 部位：沒有（確認沒有成交），什麼都不用做"
@@ -311,7 +343,7 @@ NO_POSITION_LINE = "OS 部位：沒有（確認沒有成交），什麼都不用
 def position_line(record: PositionRecord) -> str:
     """一句話講清楚 OS 現在持有什麼、要平的話送什麼單。每次寫狀態檔都記進 log。
 
-    為什麼需要它：狀態檔讀不懂的那天，log 是唯一還在的記錄。帳戶 APP 上看到的是
+    為什麼需要它：狀態檔與備份都讀不懂的那天，log 是唯一還在的記錄。帳戶 APP 上看到的是
     使用者自己的部位、OS、PTS 加起來的淨額，看不出哪幾口是 OS 的
     （2026-11-15 起 PTS 和 OS 在同一個帳戶交易同一個微台合約）。
     所以這一行要能**照著做**：直接寫出要送的那張單，不是叫人自己推。
@@ -340,9 +372,23 @@ def position_line(record: PositionRecord) -> str:
 
 
 def write_position(record: PositionRecord, path: str = STATE_PATH) -> None:
-    """原子寫入。
+    """原子寫入，寫成功之後再寫一份備份（見模組說明第 4 點）。
 
-    暫存檔刻意建在**目標檔案的同一個目錄**——跨檔案系統的 `os.replace` 不是原子的，
+    備份寫不進去不往外拋：正式檔已經寫好了，這一班照常；只是正式檔哪天壞掉時，
+    告警會用上一次的備份。
+    """
+    text = json.dumps(asdict(record), ensure_ascii=False, indent=2)
+    _write_atomically(path, text)
+    # ⚠️ 狀態檔與備份都讀不懂時，告警叫人照這一行平倉（見 `position_line`）。
+    logger.info("狀態檔已更新。%s", position_line(record))
+    try:
+        _write_atomically(_backup_path(path), text)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("狀態檔的備份寫不進去（%s）：%s", type(exc).__name__, exc)
+
+
+def _write_atomically(path: str, text: str) -> None:
+    """暫存檔刻意建在**目標檔案的同一個目錄**——跨檔案系統的 `os.replace` 不是原子的，
     而系統暫存目錄與專案目錄很可能不在同一個磁碟上。
     """
     directory = os.path.dirname(os.path.abspath(path))
@@ -351,7 +397,7 @@ def write_position(record: PositionRecord, path: str = STATE_PATH) -> None:
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".position-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(asdict(record), fh, ensure_ascii=False, indent=2)
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())     # 確認資料真的落磁碟，不只是進了作業系統快取
         os.replace(tmp, path)
@@ -360,6 +406,3 @@ def write_position(record: PositionRecord, path: str = STATE_PATH) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-
-    # ⚠️ 狀態檔讀不懂時，告警叫人照這一行平倉（見 `position_line`）。
-    logger.info("狀態檔已更新。%s", position_line(record))

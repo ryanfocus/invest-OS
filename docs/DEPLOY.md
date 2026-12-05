@@ -181,6 +181,7 @@ state/
   reconciled.txt               哪幾天已經對過帳（沒帶過來只會把最近 5 天再對一次）
   open-price-samples.jsonl     群益 vs 期交所的比對樣本
   position.json                當天的部位（隔天就沒用了）
+  position.backup.json         position.json 的備份（它讀不懂時告警靠這份寫口數）
 ```
 
 **前兩個是累積型的稽核歷史，重建不回來。**
@@ -191,7 +192,7 @@ state/
 `open-price-samples.jsonl` 是在累積一個還沒有答案的問題：2026-08-10 群益給的
 大台開盤價比期交所多 2 點，其他天都一樣。要判斷那是偶發還是常態，得累積幾週。
 
-`position.json` 不用複製——那是當日的東西。
+`position.json`、`position.backup.json` 不用複製——那是當日的東西。
 
 ---
 
